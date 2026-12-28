@@ -219,7 +219,8 @@ function OutboundMessage(;
     channel::Symbol,
     session_key::AbstractString,
     chat_id::AbstractString,
-    text::AbstractString,
+    text::AbstractString = "",
+    content_parts::Union{Nothing,Vector{ContentPart}} = nothing,
     version::Int = 1,
     message_id::UUID = uuid4(),
     correlation_id::Union{Nothing,UUID} = nothing,
@@ -228,6 +229,11 @@ function OutboundMessage(;
     delivery_policy::DeliveryPolicy = DeliveryPolicy(),
     metadata::Dict{String,Any} = Dict{String,Any}(),
 )
+    parts = if content_parts !== nothing
+        content_parts
+    else
+        ContentPart[TextPart(String(text))]
+    end
     return OutboundMessage(
         version,
         message_id,
@@ -236,7 +242,7 @@ function OutboundMessage(;
         String(session_key),
         String(chat_id),
         timestamp,
-        ContentPart[TextPart(String(text))],
+        parts,
         format,
         delivery_policy,
         metadata,

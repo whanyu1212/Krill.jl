@@ -9,7 +9,7 @@ using ..PromptContext: DEFAULT_BOOTSTRAP_DOCS
 export RetryConfig, AgentHooks, Agent,
     MemoryConfig, BuiltinToolsConfig, SkillsConfig,
     ClaudeCodeConfig, CodexConfig, PromptContextConfig, SubagentConfig,
-    ClawHubConfig, StreamingConfig
+    ClawHubConfig, StreamingConfig, MultimodalConfig
 
 # ---------------------------------------------------------------------------
 # RetryConfig
@@ -333,6 +333,59 @@ function StreamingConfig(;
     return StreamingConfig(enable, Float64(edit_interval_s), show_tool_progress, String(cursor))
 end
 
+"""
+    MultimodalConfig(; enable_media_download=true, max_media_bytes=20_971_520,
+                       enable_voice_transcription=true, transcription_model="gpt-4o-mini-transcribe",
+                       transcription_api_key=nothing, transcription_base_url="https://api.openai.com/v1",
+                       transcription_language=nothing, transcription_request=nothing)
+
+Configuration for inbound media hydration (Telegram `getFile` / Discord attachment download),
+optional speech-to-text voice note transcription, and media size limits.
+"""
+struct MultimodalConfig
+    enable_media_download::Bool
+    max_media_bytes::Int
+    enable_voice_transcription::Bool
+    transcription_model::String
+    transcription_api_key::Union{Nothing,String}
+    transcription_base_url::String
+    transcription_language::Union{Nothing,String}
+    transcription_request::Union{Nothing,Function}
+end
+
+function MultimodalConfig(;
+    enable_media_download::Bool = true,
+    max_media_bytes::Int = 20 * 1024 * 1024,
+    enable_voice_transcription::Bool = true,
+    transcription_model::AbstractString = "gpt-4o-mini-transcribe",
+    transcription_api_key::Union{Nothing,AbstractString} = nothing,
+    transcription_base_url::AbstractString = "https://api.openai.com/v1",
+    transcription_language::Union{Nothing,AbstractString} = nothing,
+    transcription_request::Union{Nothing,Function} = nothing,
+)
+    max_media_bytes > 0 || throw(ArgumentError("max_media_bytes must be > 0"))
+    api_key_clean = if transcription_api_key === nothing || isempty(strip(String(transcription_api_key)))
+        nothing
+    else
+        strip(String(transcription_api_key))
+    end
+    lang_clean = if transcription_language === nothing || isempty(strip(String(transcription_language)))
+        nothing
+    else
+        strip(String(transcription_language))
+    end
+    return MultimodalConfig(
+        enable_media_download,
+        max_media_bytes,
+        enable_voice_transcription,
+        String(transcription_model),
+        api_key_clean,
+        String(transcription_base_url),
+        lang_clean,
+        transcription_request,
+    )
+end
+
 # ---------------------------------------------------------------------------
 # Agent
 # ---------------------------------------------------------------------------
@@ -410,6 +463,8 @@ struct Agent
     clawhub::ClawHubConfig
     # Streaming & live tool progress
     streaming::StreamingConfig
+    # Multimodal (media download & voice transcription)
+    multimodal::MultimodalConfig
     # History summarization
     enable_history_summarization::Bool
     history_summarization_max_chars::Int
@@ -509,6 +564,8 @@ function Agent(
     clawhub_blocked_authors::AbstractVector = String[],
     # Streaming — grouped config (syncs with llm_stream when omitted)
     streaming::Union{StreamingConfig,Nothing} = nothing,
+    # Multimodal — grouped config
+    multimodal::Union{MultimodalConfig,Nothing} = nothing,
     # History summarization
     enable_history_summarization::Bool = false,
     history_summarization_max_chars::Int = 2_000,
@@ -605,6 +662,7 @@ function Agent(
 
     st = streaming !== nothing ? streaming : StreamingConfig(enable = llm_stream)
     resolved_stream = llm_stream || st.enable
+    mm = multimodal !== nothing ? multimodal : MultimodalConfig()
 
     return Agent(
         provider,
@@ -635,6 +693,7 @@ function Agent(
         sa,
         ch,
         st,
+        mm,
         enable_history_summarization,
         history_summarization_max_chars,
         enable_google_workspace,

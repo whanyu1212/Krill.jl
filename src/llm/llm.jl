@@ -12,6 +12,7 @@ using Base64
 using Dates
 using HTTP
 using JSON3
+using UUIDs
 
 using ..Types:
     BinaryPart, ContentPart, ErrorEnvelope, InboundMessage, TextPart, ToolCallEvent, ToolResultEvent, message_text
@@ -33,11 +34,13 @@ export AbstractLLMProvider,
     LLMResponse,
     build_context,
     chat_completion,
+    transcribe_audio,
     make_llm_processor
 
 include("codex_auth.jl")
 include("providers.jl")
 include("api.jl")
+include("audio.jl")
 include("context.jl")
 include("parsing.jl")
 include("streaming.jl")

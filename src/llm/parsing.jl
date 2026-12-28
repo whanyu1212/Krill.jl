@@ -290,7 +290,10 @@ function _responses_messages_to_chat_messages(
                     ),
                 )
             elseif ptype == "input_file"
-                # Chat Completions has a reduced file schema; keep file references as plain text context.
+                # Chat Completions has a reduced file schema: inline UTF-8 text files when possible
+                # and preserve clean placeholders for binary/audio attachments.
+                mime = lowercase(strip(String(get(part, "mime_type", "application/octet-stream"))))
+                fname = haskey(part, "filename") ? String(part["filename"]) : "uploaded_file"
                 if haskey(part, "file_url")
                     push!(
                         mapped_content,
@@ -308,11 +311,42 @@ function _responses_messages_to_chat_messages(
                         ),
                     )
                 elseif haskey(part, "file_data")
-                    fname = haskey(part, "filename") ? String(part["filename"]) : "uploaded_file"
-                    push!(mapped_content, Dict{String,Any}(
-                        "type" => "text",
-                        "text" => "[file_data] " * fname,
-                    ))
+                    is_text_mime =
+                        startswith(mime, "text/") ||
+                        mime in ("application/json", "application/xml", "application/javascript", "application/x-yaml")
+                    decoded_text = nothing
+                    if is_text_mime
+                        decoded_text = try
+                            raw_bytes = base64decode(String(part["file_data"]))
+                            s = String(raw_bytes)
+                            isvalid(s) ? (length(s) > 32_000 ? String(first(s, 32_000)) * "\n…[truncated]" : s) :
+                            nothing
+                        catch _
+                            nothing
+                        end
+                    end
+                    if decoded_text !== nothing
+                        push!(
+                            mapped_content,
+                            Dict{String,Any}(
+                                "type" => "text",
+                                "text" => "[Attached file: $(fname)]\n$(decoded_text)",
+                            ),
+                        )
+                    elseif startswith(mime, "audio/")
+                        push!(
+                            mapped_content,
+                            Dict{String,Any}(
+                                "type" => "text",
+                                "text" => "[Audio attachment: $(fname) ($(mime))]",
+                            ),
+                        )
+                    else
+                        push!(mapped_content, Dict{String,Any}(
+                            "type" => "text",
+                            "text" => "[file_data] " * fname,
+                        ))
+                    end
                 end
             end
         end

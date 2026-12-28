@@ -12,13 +12,16 @@ using ...ChannelInterface: AbstractChannel, make_inbound_handler
 import ...ChannelInterface:
     channel_name, make_sender, normalize,
     start_channel!, stop_channel!, send_typing, send_direct,
-    edit_direct, supports_editing, extract_message_id, is_allowed
+    edit_direct, supports_editing, extract_message_id,
+    hydrate_media, send_media_direct, is_allowed
 
 export DiscordClient,
     DiscordAPIError,
     DiscordChannel,
     discord_send_message,
     discord_edit_message,
+    discord_send_file,
+    discord_download_attachment,
     discord_trigger_typing
 
 # ---------------------------------------------------------------------------
@@ -136,6 +139,127 @@ Trigger the typing indicator in a Discord channel.
 function discord_trigger_typing(client::DiscordClient, channel_id::AbstractString)
     _api_call(client, "POST", "/channels/$(channel_id)/typing")
     return nothing
+end
+
+"""
+    discord_download_attachment(client, url; max_bytes=20_971_520) -> Vector{UInt8}
+
+Download raw bytes of a Discord attachment URL without sending Bot credentials to the CDN host.
+Throws `ArgumentError` if the URL scheme is invalid or the payload exceeds `max_bytes`.
+"""
+function discord_download_attachment(
+    client::DiscordClient,
+    url::AbstractString;
+    max_bytes::Int = 20 * 1024 * 1024,
+)
+    max_bytes > 0 || throw(ArgumentError("max_bytes must be > 0"))
+    u = strip(String(url))
+    (startswith(u, "https://") || startswith(u, "http://")) ||
+        throw(ArgumentError("Discord attachment URL must start with http:// or https://"))
+    headers = Pair{String,String}["User-Agent" => "Krill.jl (https://github.com/krill-jl, 0.1)"]
+    response = try
+        client.request("GET", u, headers, UInt8[])
+    catch e
+        if e isa HTTP.Exceptions.StatusError && e.response isa HTTP.Response
+            e.response
+        else
+            rethrow()
+        end
+    end
+    if response.status < 200 || response.status >= 300
+        throw(DiscordAPIError("GET attachment", "HTTP status $(response.status)", Int(response.status)))
+    end
+    bytes = Vector{UInt8}(response.body)
+    if length(bytes) > max_bytes
+        throw(ArgumentError("Discord attachment ($(length(bytes)) bytes) exceeds max_bytes=$(max_bytes)"))
+    end
+    return bytes
+end
+
+function _sanitize_discord_filename(name::AbstractString)
+    cleaned = replace(String(name), r"[\"\r\n]" => "_")
+    return isempty(strip(cleaned)) ? "attachment.bin" : cleaned
+end
+
+"""
+    discord_send_file(client, channel_id, bytes, filename; media_type="application/octet-stream", content="")
+    discord_send_file(client, channel_id, part::BinaryPart; content="")
+
+Upload a file attachment to a Discord channel via `multipart/form-data`
+(`POST /channels/{channel_id}/messages`).
+"""
+function discord_send_file(
+    client::DiscordClient,
+    channel_id::AbstractString,
+    bytes::Vector{UInt8},
+    filename::AbstractString;
+    media_type::AbstractString = "application/octet-stream",
+    content::AbstractString = "",
+)
+    safe_name = _sanitize_discord_filename(filename)
+    boundary = "----KrillDiscordBoundary" * replace(string(uuid4()), "-" => "")
+    payload_dict = Dict{String,Any}(
+        "attachments" => Any[Dict{String,Any}("id" => 0, "filename" => safe_name)],
+    )
+    isempty(content) || (payload_dict["content"] = String(content))
+
+    buf = IOBuffer()
+    write(buf, "--", boundary, "\r\n")
+    write(buf, "Content-Disposition: form-data; name=\"payload_json\"\r\n")
+    write(buf, "Content-Type: application/json\r\n\r\n")
+    write(buf, JSON3.write(payload_dict), "\r\n")
+    write(buf, "--", boundary, "\r\n")
+    write(buf, "Content-Disposition: form-data; name=\"files[0]\"; filename=\"", safe_name, "\"\r\n")
+    write(buf, "Content-Type: ", String(media_type), "\r\n\r\n")
+    write(buf, bytes)
+    write(buf, "\r\n--", boundary, "--\r\n")
+
+    path = "/channels/$(channel_id)/messages"
+    url = "$(client.api_base)$(path)"
+    headers = [
+        "Authorization" => "Bot $(client.token)",
+        "Content-Type" => "multipart/form-data; boundary=$(boundary)",
+        "User-Agent" => "Krill.jl (https://github.com/krill-jl, 0.1)",
+    ]
+    response = try
+        client.request("POST", url, headers, take!(buf))
+    catch e
+        if e isa HTTP.Exceptions.StatusError && e.response isa HTTP.Response
+            e.response
+        else
+            rethrow()
+        end
+    end
+
+    if response.status < 200 || response.status >= 300
+        description = try
+            parsed = JSON3.read(String(response.body))
+            String(get(parsed, :message, "HTTP $(response.status)"))
+        catch _
+            "HTTP status $(response.status)"
+        end
+        throw(DiscordAPIError(path, description, Int(response.status)))
+    end
+    if response.status == 204 || isempty(response.body)
+        return nothing
+    end
+    return JSON3.read(String(response.body))
+end
+
+function discord_send_file(
+    client::DiscordClient,
+    channel_id::AbstractString,
+    part::BinaryPart;
+    content::AbstractString = "",
+)
+    if part.bytes !== nothing
+        fname = something(part.filename, "attachment.bin")
+        return discord_send_file(client, channel_id, part.bytes, fname; media_type = part.media_type, content = content)
+    elseif part.url !== nothing && !isempty(part.url)
+        combined = isempty(content) ? part.url : "$(content)\n$(part.url)"
+        return discord_send_message(client, channel_id, combined)
+    end
+    throw(ArgumentError("BinaryPart must have either bytes or url to send to Discord"))
 end
 
 # ---------------------------------------------------------------------------
@@ -603,6 +727,8 @@ end
 function make_discord_sender(client::DiscordClient)
     return function (msg::OutboundMessage)
         text = message_text(msg)
+        media_parts = BinaryPart[p for p in msg.content_parts if p isa BinaryPart]
+
         if msg.format === :telegram_html
             # Strip basic HTML tags for Discord (best-effort)
             text = replace(text, r"<b>(.*?)</b>" => s"**\1**")
@@ -618,28 +744,41 @@ function make_discord_sender(client::DiscordClient)
 
         # Convert unsupported markdown (tables, headings, HRs) to Discord-friendly format
         text = _markdown_to_discord(text)
-
-        # Discord has a 2000 char limit per message
-        chunks = length(text) > 2000 ? _split_message(text, 2000) : String[text]
         streamed_id = get(msg.metadata, "streamed_message_id", nothing)
 
-        first_res = nothing
-        if streamed_id !== nothing && !isempty(strip(string(streamed_id)))
-            first_res = try
-                discord_edit_message(client, msg.chat_id, string(streamed_id), chunks[1])
-            catch err
-                @warn "discord streamed message final edit failed; sending new message" channel_id=msg.chat_id streamed_message_id=streamed_id error=sprint(
-                    showerror,
-                    err,
-                )
-                discord_send_message(client, msg.chat_id, chunks[1])
-            end
-        else
-            first_res = discord_send_message(client, msg.chat_id, chunks[1])
+        # Single attachment + short text with no live-streamed message to finalize -> send together
+        if !isempty(media_parts) && length(media_parts) == 1 &&
+           (streamed_id === nothing || isempty(strip(string(streamed_id)))) &&
+           length(text) <= 2000
+            return discord_send_file(client, msg.chat_id, media_parts[1]; content = text)
         end
 
-        for idx in 2:length(chunks)
-            discord_send_message(client, msg.chat_id, chunks[idx])
+        first_res = nothing
+        if !isempty(text) || isempty(media_parts)
+            # Discord has a 2000 char limit per message
+            chunks = length(text) > 2000 ? _split_message(text, 2000) : String[text]
+            if streamed_id !== nothing && !isempty(strip(string(streamed_id)))
+                first_res = try
+                    discord_edit_message(client, msg.chat_id, string(streamed_id), chunks[1])
+                catch err
+                    @warn "discord streamed message final edit failed; sending new message" channel_id=msg.chat_id streamed_message_id=streamed_id error=sprint(
+                        showerror,
+                        err,
+                    )
+                    discord_send_message(client, msg.chat_id, chunks[1])
+                end
+            else
+                first_res = discord_send_message(client, msg.chat_id, chunks[1])
+            end
+
+            for idx in 2:length(chunks)
+                discord_send_message(client, msg.chat_id, chunks[idx])
+            end
+        end
+
+        for part in media_parts
+            res = discord_send_file(client, msg.chat_id, part)
+            first_res === nothing && (first_res = res)
         end
         return first_res
     end
@@ -743,6 +882,59 @@ end
 
 function edit_direct(ch::DiscordChannel, chat_id, message_id, text::AbstractString; kwargs...)
     return discord_edit_message(ch.client, string(chat_id), string(message_id), String(text))
+end
+
+function hydrate_media(ch::DiscordChannel, msg::InboundMessage; max_bytes::Int = 20 * 1024 * 1024)
+    has_unhydrated = any(p -> p isa BinaryPart && p.bytes === nothing && p.url !== nothing, msg.content_parts)
+    has_unhydrated || return msg
+
+    new_parts = ContentPart[]
+    changed = false
+    for part in msg.content_parts
+        if part isa BinaryPart && part.bytes === nothing && part.url !== nothing
+            bytes = try
+                discord_download_attachment(ch.client, part.url; max_bytes = max_bytes)
+            catch err
+                @warn "Failed to download Discord media attachment" url=part.url media_type=part.media_type error=sprint(
+                    showerror,
+                    err,
+                )
+                nothing
+            end
+            if bytes !== nothing
+                push!(new_parts, BinaryPart(part.media_type, part.url, bytes, part.filename))
+                changed = true
+                continue
+            end
+        end
+        push!(new_parts, part)
+    end
+    changed || return msg
+
+    return InboundMessage(
+        msg.version,
+        msg.message_id,
+        msg.idempotency_key,
+        msg.correlation_id,
+        msg.channel,
+        msg.session_key,
+        msg.user_id,
+        msg.chat_id,
+        msg.timestamp,
+        new_parts,
+        msg.metadata,
+        msg.raw,
+    )
+end
+
+function send_media_direct(
+    ch::DiscordChannel,
+    chat_id,
+    part::BinaryPart;
+    caption::Union{Nothing,AbstractString} = nothing,
+)
+    content = caption === nothing ? "" : _markdown_to_discord(String(caption))
+    return discord_send_file(ch.client, string(chat_id), part; content = content)
 end
 
 function start_channel!(

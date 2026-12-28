@@ -11,15 +11,22 @@ using ...ChannelInterface: AbstractChannel, make_inbound_handler
 import ...ChannelInterface:
     channel_name, make_sender, normalize,
     start_channel!, stop_channel!, send_typing, send_direct,
-    edit_direct, supports_editing, extract_message_id, is_allowed
+    edit_direct, supports_editing, extract_message_id,
+    hydrate_media, send_media_direct, is_allowed
 
 export TelegramClient,
     TelegramAPIError,
     TelegramChannel,
     TelegramWebhookChannel,
     get_updates,
+    get_file,
+    download_file,
     send_message,
     edit_message,
+    send_photo,
+    send_document,
+    send_voice,
+    send_audio,
     send_chat_action,
     set_webhook,
     delete_webhook,
@@ -209,6 +216,321 @@ function send_chat_action(
         "action" => String(action),
     )
     return _api_call(client, "sendChatAction"; payload = payload)
+end
+
+function _sanitize_multipart_filename(name::AbstractString)
+    cleaned = replace(String(name), r"[\"\r\n]" => "_")
+    return isempty(strip(cleaned)) ? "attachment.bin" : cleaned
+end
+
+function _build_multipart_body(
+    fields::Vector{Pair{String,String}},
+    file_field::AbstractString,
+    filename::AbstractString,
+    media_type::AbstractString,
+    bytes::Vector{UInt8},
+)
+    boundary = "----KrillBoundary" * replace(string(uuid4()), "-" => "")
+    buf = IOBuffer()
+    for (k, v) in fields
+        write(buf, "--", boundary, "\r\n")
+        write(buf, "Content-Disposition: form-data; name=\"", k, "\"\r\n\r\n")
+        write(buf, v, "\r\n")
+    end
+    safe_name = _sanitize_multipart_filename(filename)
+    write(buf, "--", boundary, "\r\n")
+    write(
+        buf,
+        "Content-Disposition: form-data; name=\"",
+        String(file_field),
+        "\"; filename=\"",
+        safe_name,
+        "\"\r\n",
+    )
+    write(buf, "Content-Type: ", String(media_type), "\r\n\r\n")
+    write(buf, bytes)
+    write(buf, "\r\n--", boundary, "--\r\n")
+    return "multipart/form-data; boundary=$(boundary)", take!(buf)
+end
+
+function _api_call_multipart(
+    client::TelegramClient,
+    method::AbstractString,
+    fields::Vector{Pair{String,String}},
+    file_field::AbstractString,
+    filename::AbstractString,
+    media_type::AbstractString,
+    bytes::Vector{UInt8},
+)
+    url = "$(client.base_url)/$(method)"
+    content_type, body = _build_multipart_body(fields, file_field, filename, media_type, bytes)
+    headers = ["Content-Type" => content_type]
+    response = try
+        client.request("POST", url, headers, body)
+    catch e
+        if e isa HTTP.Exceptions.StatusError && e.response isa HTTP.Response
+            e.response
+        else
+            rethrow()
+        end
+    end
+
+    if response.status < 200 || response.status >= 300
+        description = "HTTP status $(response.status)"
+        code = Int(response.status)
+        try
+            body_str = String(response.body)
+            if !isempty(body_str)
+                err_parsed = JSON3.read(body_str)
+                haskey(err_parsed, :description) && (description = String(err_parsed[:description]))
+                haskey(err_parsed, :error_code) && (code = Int(err_parsed[:error_code]))
+            end
+        catch _
+        end
+        throw(TelegramAPIError(String(method), description, code))
+    end
+
+    parsed = JSON3.read(String(response.body))
+    ok = haskey(parsed, :ok) ? Bool(parsed[:ok]) : false
+    if !ok
+        description = haskey(parsed, :description) ? String(parsed[:description]) : "Unknown Telegram API failure"
+        code = haskey(parsed, :error_code) ? Int(parsed[:error_code]) : Int(response.status)
+        throw(TelegramAPIError(String(method), description, code))
+    end
+    return parsed[:result]
+end
+
+"""
+    get_file(client, file_id) -> Any
+
+Fetch Telegram file metadata (`file_id`, `file_size`, `file_path`) via `getFile`.
+"""
+function get_file(client::TelegramClient, file_id::AbstractString)
+    return _api_call(client, "getFile"; payload = Dict{String,Any}("file_id" => String(file_id)))
+end
+
+function _telegram_file_download_url(client::TelegramClient, file_path::AbstractString)
+    clean_path = lstrip(String(file_path), '/')
+    base = rstrip(client.base_url, '/')
+    idx = findlast("/bot", base)
+    if idx !== nothing
+        prefix = base[1:(first(idx) - 1)]
+        rest = base[first(idx):end]
+        return "$(prefix)/file$(rest)/$(clean_path)"
+    end
+    return "$(base)/file/$(clean_path)"
+end
+
+"""
+    download_file(client, file_id; max_bytes=20_971_520) -> Vector{UInt8}
+
+Resolve `file_id` via [`get_file`](@ref) and download the raw bytes from Telegram's
+file endpoint. Throws `ArgumentError` if the file exceeds `max_bytes`.
+"""
+function download_file(
+    client::TelegramClient,
+    file_id::AbstractString;
+    max_bytes::Int = 20 * 1024 * 1024,
+)
+    max_bytes > 0 || throw(ArgumentError("max_bytes must be > 0"))
+    info = get_file(client, file_id)
+    if haskey(info, :file_size) && info[:file_size] !== nothing
+        fsize = Int(info[:file_size])
+        if fsize > max_bytes
+            throw(ArgumentError("Telegram file $(file_id) size $(fsize) exceeds max_bytes=$(max_bytes)"))
+        end
+    end
+    haskey(info, :file_path) && info[:file_path] !== nothing ||
+        throw(TelegramAPIError("getFile", "Telegram getFile response missing file_path", 0))
+    file_url = _telegram_file_download_url(client, String(info[:file_path]))
+    response = try
+        client.request("GET", file_url, Pair{String,String}[], UInt8[])
+    catch e
+        if e isa HTTP.Exceptions.StatusError && e.response isa HTTP.Response
+            e.response
+        else
+            rethrow()
+        end
+    end
+    if response.status < 200 || response.status >= 300
+        throw(TelegramAPIError("downloadFile", "HTTP status $(response.status)", Int(response.status)))
+    end
+    bytes = Vector{UInt8}(response.body)
+    if length(bytes) > max_bytes
+        throw(
+            ArgumentError(
+                "Downloaded Telegram file $(file_id) ($(length(bytes)) bytes) exceeds max_bytes=$(max_bytes)",
+            ),
+        )
+    end
+    return bytes
+end
+
+function _send_telegram_media(
+    client::TelegramClient,
+    method::AbstractString,
+    field_name::AbstractString,
+    chat_id,
+    media::Union{AbstractString,Vector{UInt8}};
+    filename::AbstractString = "attachment.bin",
+    media_type::AbstractString = "application/octet-stream",
+    caption::Union{Nothing,AbstractString} = nothing,
+    parse_mode::Union{Nothing,AbstractString} = "HTML",
+)
+    if media isa Vector{UInt8}
+        fields = Pair{String,String}["chat_id" => string(chat_id)]
+        if caption !== nothing && !isempty(caption)
+            push!(fields, "caption" => String(caption))
+            parse_mode === nothing || push!(fields, "parse_mode" => String(parse_mode))
+        end
+        return _api_call_multipart(client, method, fields, field_name, filename, media_type, media)
+    end
+    payload = Dict{String,Any}(
+        "chat_id" => chat_id,
+        String(field_name) => String(media),
+    )
+    if caption !== nothing && !isempty(caption)
+        payload["caption"] = String(caption)
+        parse_mode === nothing || (payload["parse_mode"] = String(parse_mode))
+    end
+    return _api_call(client, method; payload = payload)
+end
+
+"""
+    send_photo(client, chat_id, photo; filename="photo.jpg", media_type="image/jpeg", caption=nothing, parse_mode="HTML")
+
+Send a photo (raw `Vector{UInt8}` via multipart upload, or URL / `file_id` string) via `sendPhoto`.
+"""
+function send_photo(
+    client::TelegramClient,
+    chat_id,
+    photo::Union{AbstractString,Vector{UInt8}};
+    filename::AbstractString = "photo.jpg",
+    media_type::AbstractString = "image/jpeg",
+    caption::Union{Nothing,AbstractString} = nothing,
+    parse_mode::Union{Nothing,AbstractString} = "HTML",
+)
+    return _send_telegram_media(
+        client, "sendPhoto", "photo", chat_id, photo;
+        filename = filename, media_type = media_type, caption = caption, parse_mode = parse_mode,
+    )
+end
+
+"""
+    send_document(client, chat_id, document; filename="document.bin", media_type="application/octet-stream", caption=nothing, parse_mode="HTML")
+
+Send a document/file via `sendDocument`.
+"""
+function send_document(
+    client::TelegramClient,
+    chat_id,
+    document::Union{AbstractString,Vector{UInt8}};
+    filename::AbstractString = "document.bin",
+    media_type::AbstractString = "application/octet-stream",
+    caption::Union{Nothing,AbstractString} = nothing,
+    parse_mode::Union{Nothing,AbstractString} = "HTML",
+)
+    return _send_telegram_media(
+        client, "sendDocument", "document", chat_id, document;
+        filename = filename, media_type = media_type, caption = caption, parse_mode = parse_mode,
+    )
+end
+
+"""
+    send_voice(client, chat_id, voice; filename="voice.ogg", media_type="audio/ogg", caption=nothing, parse_mode="HTML")
+
+Send a voice message via `sendVoice`.
+"""
+function send_voice(
+    client::TelegramClient,
+    chat_id,
+    voice::Union{AbstractString,Vector{UInt8}};
+    filename::AbstractString = "voice.ogg",
+    media_type::AbstractString = "audio/ogg",
+    caption::Union{Nothing,AbstractString} = nothing,
+    parse_mode::Union{Nothing,AbstractString} = "HTML",
+)
+    return _send_telegram_media(
+        client, "sendVoice", "voice", chat_id, voice;
+        filename = filename, media_type = media_type, caption = caption, parse_mode = parse_mode,
+    )
+end
+
+"""
+    send_audio(client, chat_id, audio; filename="audio.mp3", media_type="audio/mpeg", caption=nothing, parse_mode="HTML")
+
+Send an audio file via `sendAudio`.
+"""
+function send_audio(
+    client::TelegramClient,
+    chat_id,
+    audio::Union{AbstractString,Vector{UInt8}};
+    filename::AbstractString = "audio.mp3",
+    media_type::AbstractString = "audio/mpeg",
+    caption::Union{Nothing,AbstractString} = nothing,
+    parse_mode::Union{Nothing,AbstractString} = "HTML",
+)
+    return _send_telegram_media(
+        client, "sendAudio", "audio", chat_id, audio;
+        filename = filename, media_type = media_type, caption = caption, parse_mode = parse_mode,
+    )
+end
+
+function _send_telegram_binary_part(
+    client::TelegramClient,
+    chat_id,
+    part::BinaryPart;
+    caption::Union{Nothing,AbstractString} = nothing,
+    parse_mode::Union{Nothing,AbstractString} = "HTML",
+)
+    media = part.bytes !== nothing ? part.bytes : part.url
+    media === nothing && throw(ArgumentError("BinaryPart must have either bytes or url to send"))
+    mime = lowercase(strip(part.media_type))
+    if startswith(mime, "image/") && mime != "image/svg+xml" && mime != "image/webp"
+        fname = something(part.filename, "image.png")
+        return send_photo(
+            client,
+            chat_id,
+            media;
+            filename = fname,
+            media_type = part.media_type,
+            caption = caption,
+            parse_mode = parse_mode,
+        )
+    elseif mime == "audio/ogg" || mime == "audio/opus"
+        fname = something(part.filename, "voice.ogg")
+        return send_voice(
+            client,
+            chat_id,
+            media;
+            filename = fname,
+            media_type = part.media_type,
+            caption = caption,
+            parse_mode = parse_mode,
+        )
+    elseif startswith(mime, "audio/")
+        fname = something(part.filename, "audio.mp3")
+        return send_audio(
+            client,
+            chat_id,
+            media;
+            filename = fname,
+            media_type = part.media_type,
+            caption = caption,
+            parse_mode = parse_mode,
+        )
+    else
+        fname = something(part.filename, "attachment.bin")
+        return send_document(
+            client,
+            chat_id,
+            media;
+            filename = fname,
+            media_type = part.media_type,
+            caption = caption,
+            parse_mode = parse_mode,
+        )
+    end
 end
 
 """
@@ -481,40 +803,48 @@ function _extract_media_parts(msg)
     if haskey(msg, :photo) && !isempty(msg[:photo])
         photo = last(msg[:photo])
         file_id = String(photo[:file_id])
-        push!(parts, BinaryPart("image/jpeg", nothing, nothing, file_id))
+        push!(parts, BinaryPart("image/jpeg", "tg://file/$(file_id)", nothing, "photo.jpg"))
     end
 
     # Document
-    if haskey(msg, :document)
+    if haskey(msg, :document) && msg[:document] !== nothing
         doc = msg[:document]
-        mime = haskey(doc, :mime_type) ? String(doc[:mime_type]) : "application/octet-stream"
+        mime =
+            (haskey(doc, :mime_type) && doc[:mime_type] !== nothing) ? String(doc[:mime_type]) :
+            "application/octet-stream"
         file_id = String(doc[:file_id])
-        filename = haskey(doc, :file_name) ? String(doc[:file_name]) : nothing
-        push!(parts, BinaryPart(mime, nothing, nothing, file_id))
+        filename = (haskey(doc, :file_name) && doc[:file_name] !== nothing) ? String(doc[:file_name]) : "document.bin"
+        push!(parts, BinaryPart(mime, "tg://file/$(file_id)", nothing, filename))
     end
 
     # Voice
-    if haskey(msg, :voice)
+    if haskey(msg, :voice) && msg[:voice] !== nothing
         voice = msg[:voice]
-        mime = haskey(voice, :mime_type) ? String(voice[:mime_type]) : "audio/ogg"
+        mime = (haskey(voice, :mime_type) && voice[:mime_type] !== nothing) ? String(voice[:mime_type]) : "audio/ogg"
         file_id = String(voice[:file_id])
-        push!(parts, BinaryPart(mime, nothing, nothing, file_id))
+        push!(parts, BinaryPart(mime, "tg://file/$(file_id)", nothing, "voice.ogg"))
     end
 
     # Audio
-    if haskey(msg, :audio)
+    if haskey(msg, :audio) && msg[:audio] !== nothing
         audio = msg[:audio]
-        mime = haskey(audio, :mime_type) ? String(audio[:mime_type]) : "audio/mpeg"
+        mime = (haskey(audio, :mime_type) && audio[:mime_type] !== nothing) ? String(audio[:mime_type]) : "audio/mpeg"
         file_id = String(audio[:file_id])
-        push!(parts, BinaryPart(mime, nothing, nothing, file_id))
+        filename =
+            (haskey(audio, :file_name) && audio[:file_name] !== nothing) ? String(audio[:file_name]) :
+            "audio.mp3"
+        push!(parts, BinaryPart(mime, "tg://file/$(file_id)", nothing, filename))
     end
 
     # Video
-    if haskey(msg, :video)
+    if haskey(msg, :video) && msg[:video] !== nothing
         video = msg[:video]
-        mime = haskey(video, :mime_type) ? String(video[:mime_type]) : "video/mp4"
+        mime = (haskey(video, :mime_type) && video[:mime_type] !== nothing) ? String(video[:mime_type]) : "video/mp4"
         file_id = String(video[:file_id])
-        push!(parts, BinaryPart(mime, nothing, nothing, file_id))
+        filename =
+            (haskey(video, :file_name) && video[:file_name] !== nothing) ? String(video[:file_name]) :
+            "video.mp4"
+        push!(parts, BinaryPart(mime, "tg://file/$(file_id)", nothing, filename))
     end
 
     # Sticker
@@ -527,7 +857,7 @@ function _extract_media_parts(msg)
             false
         end
         mime = is_animated ? "application/x-tgsticker" : "image/webp"
-        push!(parts, BinaryPart(mime, nothing, nothing, file_id))
+        push!(parts, BinaryPart(mime, "tg://file/$(file_id)", nothing, is_animated ? "sticker.tgs" : "sticker.webp"))
     end
 
     return parts
@@ -632,6 +962,16 @@ function _split_telegram_chunks(text::AbstractString, max_chars::Int = 4096)
     return chunks
 end
 
+function _format_telegram_payload(raw_text::AbstractString, format::Symbol)
+    text = String(raw_text)
+    if format === :telegram_html
+        return text, "HTML"
+    elseif format === :markdown
+        return _markdown_to_telegram_html(text), "HTML"
+    end
+    return text, nothing
+end
+
 function _send_telegram_chunk(
     client::TelegramClient,
     chat_id,
@@ -639,14 +979,7 @@ function _send_telegram_chunk(
     format::Symbol;
     log_msg_id = nothing,
 )
-    text = String(raw_chunk)
-    parse_mode = nothing
-    if format === :telegram_html
-        parse_mode = "HTML"
-    elseif format === :markdown
-        parse_mode = "HTML"
-        text = _markdown_to_telegram_html(text)
-    end
+    text, parse_mode = _format_telegram_payload(raw_chunk, format)
 
     try
         return send_message(client, chat_id, text; parse_mode = parse_mode)
@@ -689,48 +1022,164 @@ function _edit_telegram_chunk(
     end
 end
 
+function _send_telegram_media_with_fallback(
+    client::TelegramClient,
+    chat_id,
+    part::BinaryPart,
+    raw_caption::Union{Nothing,AbstractString},
+    format::Symbol;
+    log_msg_id = nothing,
+)
+    if raw_caption === nothing || isempty(raw_caption)
+        return _send_telegram_binary_part(client, chat_id, part; caption = nothing, parse_mode = nothing)
+    end
+    caption_text, parse_mode = _format_telegram_payload(String(raw_caption), format)
+    try
+        return _send_telegram_binary_part(client, chat_id, part; caption = caption_text, parse_mode = parse_mode)
+    catch err
+        code = _error_code(err)
+        if parse_mode == "HTML" && code == 400
+            @warn "telegram HTML caption send failed; retrying as plain text" chat_id=chat_id message_id=log_msg_id
+            return _send_telegram_binary_part(
+                client,
+                chat_id,
+                part;
+                caption = String(raw_caption),
+                parse_mode = nothing,
+            )
+        end
+        rethrow()
+    end
+end
+
 """
     make_telegram_sender(client::TelegramClient) -> Function
 
 Return a sender function suitable for `register_sender!`.
 The returned function takes an [`OutboundMessage`](@ref) and sends its text
-content to the appropriate chat via the Telegram Bot API. When
-`msg.metadata["streamed_message_id"]` is set, the first chunk finalizes that
+and any [`BinaryPart`](@ref) attachments to the appropriate chat via the Telegram Bot API.
+When `msg.metadata["streamed_message_id"]` is set, the first text chunk finalizes that
 live message in place via `editMessageText` (falling back to `sendMessage` on error).
 """
 function make_telegram_sender(client::TelegramClient)
     return function (msg::OutboundMessage)
         raw_text = message_text(msg)
-        chunks = _split_telegram_chunks(raw_text, 4000)
+        media_parts = BinaryPart[p for p in msg.content_parts if p isa BinaryPart]
         streamed_id = get(msg.metadata, "streamed_message_id", nothing)
 
-        first_res = nothing
-        if streamed_id !== nothing && !isempty(strip(string(streamed_id)))
-            first_res = try
-                _edit_telegram_chunk(
-                    client,
-                    msg.chat_id,
-                    streamed_id,
-                    chunks[1],
-                    msg.format;
-                    log_msg_id = msg.message_id,
-                )
-            catch err
-                @warn "telegram streamed message final edit failed; sending new message" chat_id=msg.chat_id streamed_message_id=streamed_id error=sprint(
-                    showerror,
-                    err,
-                )
-                _send_telegram_chunk(client, msg.chat_id, chunks[1], msg.format; log_msg_id = msg.message_id)
-            end
-        else
-            first_res = _send_telegram_chunk(client, msg.chat_id, chunks[1], msg.format; log_msg_id = msg.message_id)
+        # Single attachment with short caption and no streamed message to finalize -> send together
+        if !isempty(media_parts) && length(media_parts) == 1 &&
+           (streamed_id === nothing || isempty(strip(string(streamed_id)))) &&
+           length(raw_text) <= 1024
+            return _send_telegram_media_with_fallback(
+                client,
+                msg.chat_id,
+                media_parts[1],
+                isempty(raw_text) ? nothing : raw_text,
+                msg.format;
+                log_msg_id = msg.message_id,
+            )
         end
 
-        for idx in 2:length(chunks)
-            _send_telegram_chunk(client, msg.chat_id, chunks[idx], msg.format; log_msg_id = msg.message_id)
+        first_res = nothing
+        if !isempty(raw_text) || isempty(media_parts)
+            chunks = _split_telegram_chunks(raw_text, 4000)
+            if streamed_id !== nothing && !isempty(strip(string(streamed_id)))
+                first_res = try
+                    _edit_telegram_chunk(
+                        client,
+                        msg.chat_id,
+                        streamed_id,
+                        chunks[1],
+                        msg.format;
+                        log_msg_id = msg.message_id,
+                    )
+                catch err
+                    @warn "telegram streamed message final edit failed; sending new message" chat_id=msg.chat_id streamed_message_id=streamed_id error=sprint(
+                        showerror,
+                        err,
+                    )
+                    _send_telegram_chunk(client, msg.chat_id, chunks[1], msg.format; log_msg_id = msg.message_id)
+                end
+            else
+                first_res =
+                    _send_telegram_chunk(client, msg.chat_id, chunks[1], msg.format; log_msg_id = msg.message_id)
+            end
+
+            for idx in 2:length(chunks)
+                _send_telegram_chunk(client, msg.chat_id, chunks[idx], msg.format; log_msg_id = msg.message_id)
+            end
+        end
+
+        for part in media_parts
+            res = _send_telegram_media_with_fallback(
+                client,
+                msg.chat_id,
+                part,
+                nothing,
+                msg.format;
+                log_msg_id = msg.message_id,
+            )
+            first_res === nothing && (first_res = res)
         end
         return first_res
     end
+end
+
+function _extract_tg_file_id(part::BinaryPart)
+    if part.url !== nothing && startswith(part.url, "tg://file/")
+        return String(part.url[(length("tg://file/") + 1):end])
+    elseif part.url === nothing && part.filename !== nothing && !isempty(part.filename)
+        # Backwards-compatible fallback for legacy BinaryPart(mime, nothing, nothing, file_id)
+        return String(part.filename)
+    end
+    return nothing
+end
+
+function _hydrate_telegram_media(client::TelegramClient, msg::InboundMessage; max_bytes::Int = 20 * 1024 * 1024)
+    has_unhydrated = any(p -> p isa BinaryPart && p.bytes === nothing, msg.content_parts)
+    has_unhydrated || return msg
+
+    new_parts = ContentPart[]
+    changed = false
+    for part in msg.content_parts
+        if part isa BinaryPart && part.bytes === nothing
+            file_id = _extract_tg_file_id(part)
+            if file_id !== nothing && !isempty(file_id)
+                bytes = try
+                    download_file(client, file_id; max_bytes = max_bytes)
+                catch err
+                    @warn "Failed to download Telegram media attachment" file_id=file_id media_type=part.media_type error=sprint(
+                        showerror,
+                        err,
+                    )
+                    nothing
+                end
+                if bytes !== nothing
+                    push!(new_parts, BinaryPart(part.media_type, nothing, bytes, part.filename))
+                    changed = true
+                    continue
+                end
+            end
+        end
+        push!(new_parts, part)
+    end
+    changed || return msg
+
+    return InboundMessage(
+        msg.version,
+        msg.message_id,
+        msg.idempotency_key,
+        msg.correlation_id,
+        msg.channel,
+        msg.session_key,
+        msg.user_id,
+        msg.chat_id,
+        msg.timestamp,
+        new_parts,
+        msg.metadata,
+        msg.raw,
+    )
 end
 
 # ---------------------------------------------------------------------------
@@ -822,6 +1271,19 @@ function edit_direct(ch::TelegramChannel, chat_id, message_id, text::AbstractStr
         parse_mode = parse_mode,
         disable_web_page_preview = Bool(disable_web_page_preview),
     )
+end
+
+function hydrate_media(ch::TelegramChannel, msg::InboundMessage; max_bytes::Int = 20 * 1024 * 1024)
+    return _hydrate_telegram_media(ch.client, msg; max_bytes = max_bytes)
+end
+
+function send_media_direct(
+    ch::TelegramChannel,
+    chat_id,
+    part::BinaryPart;
+    caption::Union{Nothing,AbstractString} = nothing,
+)
+    return _send_telegram_media_with_fallback(ch.client, chat_id, part, caption, :markdown)
 end
 
 function start_channel!(
@@ -947,6 +1409,19 @@ function edit_direct(ch::TelegramWebhookChannel, chat_id, message_id, text::Abst
         parse_mode = parse_mode,
         disable_web_page_preview = Bool(disable_web_page_preview),
     )
+end
+
+function hydrate_media(ch::TelegramWebhookChannel, msg::InboundMessage; max_bytes::Int = 20 * 1024 * 1024)
+    return _hydrate_telegram_media(ch.client, msg; max_bytes = max_bytes)
+end
+
+function send_media_direct(
+    ch::TelegramWebhookChannel,
+    chat_id,
+    part::BinaryPart;
+    caption::Union{Nothing,AbstractString} = nothing,
+)
+    return _send_telegram_media_with_fallback(ch.client, chat_id, part, caption, :markdown)
 end
 
 function _make_webhook_router(ch::TelegramWebhookChannel, handler::Function)

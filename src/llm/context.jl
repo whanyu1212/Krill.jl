@@ -31,16 +31,23 @@ end
 
 function _binary_to_input_item(part::BinaryPart)
     media = lowercase(strip(part.media_type))
+    is_internal_url = part.url !== nothing && startswith(part.url, "tg://")
+    external_url = is_internal_url ? nothing : part.url
+
     if startswith(media, "image/")
         item = Dict{String,Any}("type" => "input_image", "mime_type" => part.media_type)
         if part.bytes !== nothing
             item["image_url"] = "data:$(part.media_type);base64,$(base64encode(part.bytes))"
             return item
-        elseif part.url !== nothing
-            item["image_url"] = part.url
+        elseif external_url !== nothing
+            item["image_url"] = external_url
             return item
         end
-        return nothing
+        fname = something(part.filename, "image")
+        return Dict{String,Any}(
+            "type" => "input_text",
+            "text" => "[Attachment: $(fname) ($(part.media_type)) — media unavailable]",
+        )
     end
 
     item = Dict{String,Any}("type" => "input_file", "mime_type" => part.media_type)
@@ -50,17 +57,21 @@ function _binary_to_input_item(part::BinaryPart)
             item["filename"] = part.filename
         end
         return item
-    elseif part.url !== nothing
-        if startswith(part.url, "file-") || startswith(part.url, "file_")
-            item["file_id"] = part.url
-        elseif startswith(part.url, "http://") || startswith(part.url, "https://")
-            item["file_url"] = part.url
+    elseif external_url !== nothing
+        if startswith(external_url, "file-") || startswith(external_url, "file_")
+            item["file_id"] = external_url
+        elseif startswith(external_url, "http://") || startswith(external_url, "https://")
+            item["file_url"] = external_url
         else
-            item["file_id"] = part.url
+            item["file_id"] = external_url
         end
         return item
     end
-    return nothing
+    fname = something(part.filename, "file")
+    return Dict{String,Any}(
+        "type" => "input_text",
+        "text" => "[Attachment: $(fname) ($(part.media_type)) — media unavailable]",
+    )
 end
 
 function _input_content_from_parts(parts::Vector{ContentPart})

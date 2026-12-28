@@ -13,6 +13,8 @@ function register_builtin_tools!(
     enable_web_search::Bool = true,
     web_search_max_results::Int = 5,
     send_message_fn::Union{Nothing,Function} = nothing,
+    send_media_fn::Union{Nothing,Function} = nothing,
+    max_media_bytes::Int = 20 * 1024 * 1024,
     restrict_to_workspace::Bool = false,
     enable_claude_code::Bool = false,
     claude_code_model::String = "sonnet",
@@ -37,7 +39,14 @@ function register_builtin_tools!(
 
     _register_file_tools!(defs, workspace, restrict_to_workspace)
     _register_web_tools!(defs)
-    _register_integration_tools!(defs, send_message_fn)
+    _register_integration_tools!(
+        defs,
+        send_message_fn;
+        send_media_fn = send_media_fn,
+        workspace = workspace,
+        restrict_to_workspace = restrict_to_workspace,
+        max_media_bytes = max_media_bytes,
+    )
 
     if enable_exec
         _register_exec_tools!(defs, workspace, exec_timeout_s, exec_path_append, restrict_to_workspace)
@@ -241,7 +250,14 @@ end
 
 # ─── Integration tools (github, message) ─────────────────────────────
 
-function _register_integration_tools!(defs::Vector{ToolDef}, send_message_fn)
+function _register_integration_tools!(
+    defs::Vector{ToolDef},
+    send_message_fn;
+    send_media_fn = nothing,
+    workspace::AbstractString = "workspace",
+    restrict_to_workspace::Bool = false,
+    max_media_bytes::Int = 20 * 1024 * 1024,
+)
     push!(
         defs,
         ToolDef(
@@ -281,6 +297,43 @@ function _register_integration_tools!(defs::Vector{ToolDef}, send_message_fn)
                     "required" => Any["chat_id", "text"],
                 ),
                 execute = args -> _message_tool_impl(args; send_message_fn = send_message_fn),
+            ),
+        )
+    end
+
+    if send_media_fn !== nothing
+        push!(
+            defs,
+            ToolDef(
+                name = "send_file",
+                description = "Send a local image, audio clip, PDF, or document file to a chat.",
+                parameters = Dict{String,Any}(
+                    "type" => "object",
+                    "properties" => Dict{String,Any}(
+                        "chat_id" =>
+                            Dict{String,Any}("type" => "string", "description" => "Target chat identifier"),
+                        "path" => Dict{String,Any}(
+                            "type" => "string",
+                            "description" => "Path to the file to send (relative to workspace or absolute)",
+                        ),
+                        "caption" => Dict{String,Any}(
+                            "type" => "string",
+                            "description" => "Optional short caption for the attachment",
+                        ),
+                        "media_type" => Dict{String,Any}(
+                            "type" => "string",
+                            "description" => "Optional MIME type override (inferred from extension if omitted)",
+                        ),
+                    ),
+                    "required" => Any["chat_id", "path"],
+                ),
+                execute = args -> _send_file_tool_impl(
+                    args,
+                    workspace;
+                    send_media_fn = send_media_fn,
+                    restrict_to_workspace = restrict_to_workspace,
+                    max_bytes = max_media_bytes,
+                ),
             ),
         )
     end
