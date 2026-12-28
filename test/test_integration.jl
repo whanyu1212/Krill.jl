@@ -188,11 +188,11 @@ end
 
         t = Threads.@spawn begin
             processed[] = run_polling(client, function (update)
-                    handler_calls[] += 1
-                    if handler_calls[] >= 2
-                        running[] = false
-                    end
-                end; timeout = 0, poll_interval = 0.0, running = running)
+                handler_calls[] += 1
+                if handler_calls[] >= 2
+                    running[] = false
+                end
+            end; timeout = 0, poll_interval = 0.0, running = running)
         end
 
         wait(t)

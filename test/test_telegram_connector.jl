@@ -195,11 +195,11 @@
 
         handler_calls = Ref(0)
         processed = run_polling(client, function (update)
-                handler_calls[] += 1
-                if handler_calls[] == 1
-                    error("boom")  # should not kill polling
-                end
-            end; timeout = 0, poll_interval = 0.0, max_updates = 2)
+            handler_calls[] += 1
+            if handler_calls[] == 1
+                error("boom")  # should not kill polling
+            end
+        end; timeout = 0, poll_interval = 0.0, max_updates = 2)
 
         @test processed == 2
         @test handler_calls[] == 2  # both invoked despite first throwing

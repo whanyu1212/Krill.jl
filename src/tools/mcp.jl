@@ -157,10 +157,24 @@ mutable struct MCPHTTPClient <: AbstractMCPClient
     lock::ReentrantLock
     session_id::Union{Nothing,String}
     protocol_version::Union{Nothing,String}
+    http_request::Function
 end
 
-function MCPHTTPClient(server::MCPServer, transport::Symbol)
-    return MCPHTTPClient(server, transport, 0, nothing, ReentrantLock(), nothing, nothing)
+function MCPHTTPClient(
+    server::MCPServer,
+    transport::Symbol;
+    http_request::Function = HTTP.request,
+)
+    return MCPHTTPClient(
+        server,
+        transport,
+        0,
+        nothing,
+        ReentrantLock(),
+        nothing,
+        nothing,
+        http_request,
+    )
 end
 
 """
@@ -606,7 +620,7 @@ function _rpc(
     last_error = nothing
     for attempt in 1:(_MCP_HTTP_MAX_RETRIES + 1)
         response = try
-            HTTP.request(
+            client.http_request(
                 "POST",
                 String(client.server.url),
                 headers,
@@ -708,7 +722,7 @@ function _send_initialized_notification!(client::MCPHTTPClient)
     )
     headers = _http_headers_for_client(client)
     try
-        HTTP.request(
+        client.http_request(
             "POST",
             String(client.server.url),
             headers,

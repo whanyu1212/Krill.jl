@@ -464,7 +464,6 @@ function _extract_media_parts(msg)
         is_animated = try
             Bool(get(sticker, :is_animated, false))
         catch _
-            ;
             false
         end
         mime = is_animated ? "application/x-tgsticker" : "image/webp"

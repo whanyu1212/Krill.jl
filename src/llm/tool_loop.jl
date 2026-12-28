@@ -332,9 +332,9 @@ function _gemini_raw_function_call_parts(raw_response, fallback_calls::Vector{LL
         raw_parts = get(content, "parts", Any[])
         raw_parts isa AbstractVector || continue
         has_function_call = any(rp -> begin
-                p = _to_plain(rp)
-                p isa AbstractDict && haskey(p, "functionCall")
-            end, raw_parts)
+            p = _to_plain(rp)
+            p isa AbstractDict && haskey(p, "functionCall")
+        end, raw_parts)
         has_function_call || continue
 
         for raw_part in raw_parts

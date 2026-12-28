@@ -707,3 +707,185 @@ end
         shutdown!(rt)
     end
 end
+
+@testset "Issue #34: MCPHTTPClient session & protocol negotiation" begin
+    MCPMod = Krill.MCP
+    server = MCPServer(
+        name = "http_srv",
+        transport = :streamable_http,
+        url = "https://mcp.example.test/rpc",
+        headers = Dict("Authorization" => "Bearer test-token"),
+        request_timeout_s = 5.0,
+        tool_timeout_s = 5.0,
+    )
+
+    recorded = Vector{NamedTuple{(:method, :headers, :body),Tuple{String,Dict{String,String},Dict{String,Any}}}}()
+    init_count = Ref(0)
+    next_mode = Ref(:normal)
+
+    mock_http = function (verb, url, headers, body; kwargs...)
+        @test verb == "POST"
+        @test url == "https://mcp.example.test/rpc"
+        hdr_map = Dict{String,String}(String(k) => String(v) for (k, v) in headers)
+        parsed_body = Dict{String,Any}(string(k) => v for (k, v) in pairs(JSON3.read(String(body))))
+        rpc_method = String(parsed_body["method"])
+        push!(recorded, (method = rpc_method, headers = hdr_map, body = parsed_body))
+
+        if rpc_method == "initialize"
+            init_count[] += 1
+            sid = init_count[] == 1 ? "sess-alpha-1" : "sess-beta-2"
+            proto = init_count[] == 1 ? "2025-03-26" : "2025-06-18"
+            resp_body = JSON3.write(
+                Dict(
+                    "jsonrpc" => "2.0",
+                    "id" => parsed_body["id"],
+                    "result" => Dict(
+                        "protocolVersion" => proto,
+                        "capabilities" => Dict(),
+                        "serverInfo" => Dict("name" => "mock-http", "version" => "1.0"),
+                    ),
+                ),
+            )
+            return HTTP.Response(
+                200,
+                ["Content-Type" => "application/json", "mcp-session-id" => "  $(sid)  "],
+                resp_body,
+            )
+        elseif rpc_method == "notifications/initialized"
+            return HTTP.Response(202, ["Content-Type" => "application/json"], "")
+        elseif rpc_method == "tools/list"
+            if next_mode[] == :http_202
+                return HTTP.Response(202, ["Content-Type" => "application/json"], "")
+            elseif next_mode[] == :http_400_rpc
+                err_body = JSON3.write(
+                    Dict(
+                        "jsonrpc" => "2.0",
+                        "id" => parsed_body["id"],
+                        "error" => Dict("code" => -32001, "message" => "Session expired"),
+                    ),
+                )
+                return HTTP.Response(400, ["Content-Type" => "application/json"], err_body)
+            elseif next_mode[] == :http_403_plain
+                return HTTP.Response(403, ["Content-Type" => "text/plain"], "Forbidden")
+            end
+            resp_body = JSON3.write(
+                Dict(
+                    "jsonrpc" => "2.0",
+                    "id" => parsed_body["id"],
+                    "result" => Dict(
+                        "tools" => Any[
+                            Dict(
+                            "name" => "greet",
+                            "description" => "Greet user",
+                            "inputSchema" => Dict("type" => "object"),
+                        ),
+                        ],
+                    ),
+                ),
+            )
+            return HTTP.Response(200, ["Content-Type" => "application/json"], resp_body)
+        elseif rpc_method == "tools/call"
+            resp_body = JSON3.write(
+                Dict(
+                    "jsonrpc" => "2.0",
+                    "id" => parsed_body["id"],
+                    "result" => Dict("content" => Any[Dict("type" => "text", "text" => "hello-http")]),
+                ),
+            )
+            return HTTP.Response(200, ["Content-Type" => "application/json"], resp_body)
+        end
+        error("Unexpected RPC method: $(rpc_method)")
+    end
+
+    client = MCPMod.MCPHTTPClient(server, :streamable_http; http_request = mock_http)
+
+    # Helper unit checks
+    @test MCPMod._header_lookup_ci(["X-Foo" => "bar", "MCP-Session-Id" => "s1"], "mcp-session-id") == "s1"
+    @test MCPMod._header_lookup_ci(["X-Foo" => "bar"], "mcp-session-id") === nothing
+    initial_headers = Dict(MCPMod._http_headers_for_client(client))
+    @test !haskey(initial_headers, "MCP-Session-Id")
+    @test !haskey(initial_headers, "MCP-Protocol-Version")
+    @test initial_headers["Authorization"] == "Bearer test-token"
+
+    # 1. Connect captures session ID (trimmed, case-insensitive) and negotiated protocol version
+    MCPMod.connect!(client)
+    @test client.session_id == "sess-alpha-1"
+    @test client.protocol_version == "2025-03-26"
+    @test length(recorded) == 2
+    # initialize request must NOT carry session/protocol headers
+    @test recorded[1].method == "initialize"
+    @test !haskey(recorded[1].headers, "MCP-Session-Id")
+    @test !haskey(recorded[1].headers, "MCP-Protocol-Version")
+    @test recorded[1].headers["Authorization"] == "Bearer test-token"
+    # notifications/initialized MUST carry captured session ID and protocol version
+    @test recorded[2].method == "notifications/initialized"
+    @test recorded[2].headers["MCP-Session-Id"] == "sess-alpha-1"
+    @test recorded[2].headers["MCP-Protocol-Version"] == "2025-03-26"
+
+    # 2. Subsequent requests carry negotiated headers
+    tools = MCPMod.list_tools(client)
+    @test length(tools) == 1
+    @test tools[1]["name"] == "greet"
+    @test client.tools_cache !== nothing
+    @test recorded[3].method == "tools/list"
+    @test recorded[3].headers["MCP-Session-Id"] == "sess-alpha-1"
+    @test recorded[3].headers["MCP-Protocol-Version"] == "2025-03-26"
+
+    out = MCPMod.call_tool(client, "greet", Dict{String,Any}())
+    @test out == "hello-http"
+    @test recorded[4].method == "tools/call"
+    @test recorded[4].headers["MCP-Session-Id"] == "sess-alpha-1"
+    @test recorded[4].headers["MCP-Protocol-Version"] == "2025-03-26"
+
+    # 3. HTTP 202 for JSON-RPC requests is rejected
+    client.tools_cache = nothing
+    next_mode[] = :http_202
+    @test_throws ErrorException MCPMod.list_tools(client)
+
+    # 4. HTTP >= 400 JSON-RPC error body surfaces structured RPC error; plain text surfaces HTTP status
+    client.tools_cache = nothing
+    next_mode[] = :http_400_rpc
+    err_rpc = try
+        MCPMod.list_tools(client)
+        nothing
+    catch e
+        sprint(showerror, e)
+    end
+    @test err_rpc !== nothing
+    @test occursin("-32001", err_rpc)
+    @test occursin("Session expired", err_rpc)
+
+    client.tools_cache = nothing
+    next_mode[] = :http_403_plain
+    err_plain = try
+        MCPMod.list_tools(client)
+        nothing
+    catch e
+        sprint(showerror, e)
+    end
+    @test err_plain !== nothing
+    @test occursin("403", err_plain)
+    @test occursin("Forbidden", err_plain)
+
+    # 5. reconnect! clears stale session_id, protocol_version, and tools_cache before re-initializing
+    next_mode[] = :normal
+    MCPMod.list_tools(client)
+    @test client.tools_cache !== nothing
+    empty!(recorded)
+    MCPMod.reconnect!(client)
+    @test client.tools_cache === nothing
+    @test client.session_id == "sess-beta-2"
+    @test client.protocol_version == "2025-06-18"
+    @test recorded[1].method == "initialize"
+    @test !haskey(recorded[1].headers, "MCP-Session-Id")
+    @test !haskey(recorded[1].headers, "MCP-Protocol-Version")
+    @test recorded[2].method == "notifications/initialized"
+    @test recorded[2].headers["MCP-Session-Id"] == "sess-beta-2"
+    @test recorded[2].headers["MCP-Protocol-Version"] == "2025-06-18"
+
+    # 6. close! clears session state
+    MCPMod.close!(client)
+    @test client.session_id === nothing
+    @test client.protocol_version === nothing
+    @test client.tools_cache === nothing
+end
