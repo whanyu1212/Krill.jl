@@ -15,6 +15,9 @@ export AbstractChannel,
     stop_channel!,
     send_typing,
     send_direct,
+    edit_direct,
+    supports_editing,
+    extract_message_id,
     ChannelState,
     is_allowed
 
@@ -33,6 +36,9 @@ Every concrete channel must implement:
 Optional:
 - `send_typing(ch, chat_id) -> Nothing` — sends typing indicator (default: no-op)
 - `send_direct(ch, chat_id, text; kwargs...) -> Any` — sends a message directly bypassing the outbound queue (for tools, progress hints)
+- `edit_direct(ch, chat_id, message_id, text; kwargs...) -> Any` — edits an existing message in place (for live streaming / tool progress)
+- `supports_editing(ch) -> Bool` — whether the channel supports in-place message editing (default: `false`)
+- `extract_message_id(ch, send_result) -> Union{Nothing,String}` — extracts the platform message ID from a `send_direct` response
 """
 abstract type AbstractChannel end
 
@@ -99,6 +105,31 @@ and progress hints. Default throws an error.
 function send_direct(::AbstractChannel, chat_id, text::AbstractString; kwargs...)
     error("send_direct not implemented for this channel")
 end
+
+"""
+    edit_direct(ch::AbstractChannel, chat_id, message_id, text::AbstractString; kwargs...) -> Any
+
+Edit an existing platform message in place. Used by live streaming and in-place tool progress.
+Default throws an error.
+"""
+function edit_direct(::AbstractChannel, chat_id, message_id, text::AbstractString; kwargs...)
+    error("edit_direct not implemented for this channel")
+end
+
+"""
+    supports_editing(ch::AbstractChannel) -> Bool
+
+Return `true` if `ch` implements [`edit_direct`](@ref) and [`extract_message_id`](@ref).
+"""
+supports_editing(::AbstractChannel) = false
+
+"""
+    extract_message_id(ch::AbstractChannel, send_result) -> Union{Nothing,String}
+
+Extract the platform message ID string from the return value of [`send_direct`](@ref),
+or `nothing` if unavailable.
+"""
+extract_message_id(::AbstractChannel, send_result) = nothing
 
 """
     ChannelState

@@ -10,7 +10,8 @@ using ...Dedup: BoundedDedup
 using ...ChannelInterface: AbstractChannel, make_inbound_handler
 import ...ChannelInterface:
     channel_name, make_sender, normalize,
-    start_channel!, stop_channel!, send_typing, send_direct, is_allowed
+    start_channel!, stop_channel!, send_typing, send_direct,
+    edit_direct, supports_editing, extract_message_id, is_allowed
 
 export TelegramClient,
     TelegramAPIError,
@@ -18,6 +19,7 @@ export TelegramClient,
     TelegramWebhookChannel,
     get_updates,
     send_message,
+    edit_message,
     send_chat_action,
     set_webhook,
     delete_webhook,
@@ -64,10 +66,33 @@ end
 function _api_call(client::TelegramClient, method::AbstractString; payload::Dict{String,Any} = Dict{String,Any}())
     url = "$(client.base_url)/$(method)"
     headers = ["Content-Type" => "application/json"]
-    response = client.request("POST", url, headers, JSON3.write(payload))
+    response = try
+        client.request("POST", url, headers, JSON3.write(payload))
+    catch e
+        if e isa HTTP.Exceptions.StatusError && e.response isa HTTP.Response
+            e.response
+        else
+            rethrow()
+        end
+    end
 
     if response.status < 200 || response.status >= 300
-        throw(TelegramAPIError(String(method), "HTTP status $(response.status)", Int(response.status)))
+        description = "HTTP status $(response.status)"
+        code = Int(response.status)
+        try
+            body_str = String(response.body)
+            if !isempty(body_str)
+                err_parsed = JSON3.read(body_str)
+                if haskey(err_parsed, :description)
+                    description = String(err_parsed[:description])
+                end
+                if haskey(err_parsed, :error_code)
+                    code = Int(err_parsed[:error_code])
+                end
+            end
+        catch _
+        end
+        throw(TelegramAPIError(String(method), description, code))
     end
 
     parsed = JSON3.read(String(response.body))
@@ -131,6 +156,41 @@ function send_message(
     end
 
     return _api_call(client, "sendMessage"; payload = payload)
+end
+
+"""
+    edit_message(client, chat_id, message_id, text; parse_mode="HTML", disable_web_page_preview=false)
+
+Edit an existing text message in `chat_id` via Telegram's `editMessageText` API.
+Returns the updated message object, or `nothing` if Telegram reports that the message
+content is unchanged (`"message is not modified"`).
+"""
+function edit_message(
+    client::TelegramClient,
+    chat_id,
+    message_id,
+    text::AbstractString;
+    parse_mode::Union{Nothing,AbstractString} = "HTML",
+    disable_web_page_preview::Bool = false,
+)
+    payload = Dict{String,Any}(
+        "chat_id" => chat_id,
+        "message_id" => message_id isa Integer ? Int(message_id) : parse(Int, strip(string(message_id))),
+        "text" => String(text),
+        "disable_web_page_preview" => disable_web_page_preview,
+    )
+    if !isnothing(parse_mode)
+        payload["parse_mode"] = String(parse_mode)
+    end
+    try
+        return _api_call(client, "editMessageText"; payload = payload)
+    catch err
+        if err isa TelegramAPIError && err.code == 400 &&
+           occursin("message is not modified", lowercase(err.description))
+            return nothing
+        end
+        rethrow()
+    end
 end
 
 """
@@ -551,35 +611,125 @@ end
 # Sender factory: OutboundMessage -> Telegram send_message
 # ---------------------------------------------------------------------------
 
+function _split_telegram_chunks(text::AbstractString, max_chars::Int = 4096)
+    s = String(text)
+    length(s) <= max_chars && return String[s]
+    chunks = String[]
+    chars = collect(s)
+    pos = 1
+    n = length(chars)
+    while pos <= n
+        last_idx = min(n, pos + max_chars - 1)
+        if last_idx < n
+            nl = findlast(==('\n'), @view chars[pos:last_idx])
+            if nl !== nothing && nl >= max_chars ÷ 2
+                last_idx = pos + nl - 1
+            end
+        end
+        push!(chunks, String(chars[pos:last_idx]))
+        pos = last_idx + 1
+    end
+    return chunks
+end
+
+function _send_telegram_chunk(
+    client::TelegramClient,
+    chat_id,
+    raw_chunk::AbstractString,
+    format::Symbol;
+    log_msg_id = nothing,
+)
+    text = String(raw_chunk)
+    parse_mode = nothing
+    if format === :telegram_html
+        parse_mode = "HTML"
+    elseif format === :markdown
+        parse_mode = "HTML"
+        text = _markdown_to_telegram_html(text)
+    end
+
+    try
+        return send_message(client, chat_id, text; parse_mode = parse_mode)
+    catch err
+        code = _error_code(err)
+        if parse_mode == "HTML" && code == 400
+            @warn "telegram HTML send failed; retrying as plain text" chat_id=chat_id message_id=log_msg_id
+            return send_message(client, chat_id, String(raw_chunk); parse_mode = nothing)
+        end
+        rethrow()
+    end
+end
+
+function _edit_telegram_chunk(
+    client::TelegramClient,
+    chat_id,
+    edit_id,
+    raw_chunk::AbstractString,
+    format::Symbol;
+    log_msg_id = nothing,
+)
+    text = String(raw_chunk)
+    parse_mode = nothing
+    if format === :telegram_html
+        parse_mode = "HTML"
+    elseif format === :markdown
+        parse_mode = "HTML"
+        text = _markdown_to_telegram_html(text)
+    end
+
+    try
+        return edit_message(client, chat_id, edit_id, text; parse_mode = parse_mode)
+    catch err
+        code = _error_code(err)
+        if parse_mode == "HTML" && code == 400
+            @warn "telegram HTML edit failed; retrying as plain text" chat_id=chat_id message_id=log_msg_id
+            return edit_message(client, chat_id, edit_id, String(raw_chunk); parse_mode = nothing)
+        end
+        rethrow()
+    end
+end
+
 """
     make_telegram_sender(client::TelegramClient) -> Function
 
 Return a sender function suitable for `register_sender!`.
 The returned function takes an [`OutboundMessage`](@ref) and sends its text
-content to the appropriate chat via the Telegram Bot API.
+content to the appropriate chat via the Telegram Bot API. When
+`msg.metadata["streamed_message_id"]` is set, the first chunk finalizes that
+live message in place via `editMessageText` (falling back to `sendMessage` on error).
 """
 function make_telegram_sender(client::TelegramClient)
     return function (msg::OutboundMessage)
         raw_text = message_text(msg)
-        text = raw_text
-        parse_mode = nothing
-        if msg.format === :telegram_html
-            parse_mode = "HTML"
-        elseif msg.format === :markdown
-            parse_mode = "HTML"
-            text = _markdown_to_telegram_html(raw_text)
+        chunks = _split_telegram_chunks(raw_text, 4000)
+        streamed_id = get(msg.metadata, "streamed_message_id", nothing)
+
+        first_res = nothing
+        if streamed_id !== nothing && !isempty(strip(string(streamed_id)))
+            first_res = try
+                _edit_telegram_chunk(
+                    client,
+                    msg.chat_id,
+                    streamed_id,
+                    chunks[1],
+                    msg.format;
+                    log_msg_id = msg.message_id,
+                )
+            catch err
+                @warn "telegram streamed message final edit failed; sending new message" chat_id=msg.chat_id streamed_message_id=streamed_id error=sprint(
+                    showerror,
+                    err,
+                )
+                _send_telegram_chunk(client, msg.chat_id, chunks[1], msg.format; log_msg_id = msg.message_id)
+            end
+        else
+            first_res = _send_telegram_chunk(client, msg.chat_id, chunks[1], msg.format; log_msg_id = msg.message_id)
         end
 
-        try
-            send_message(client, msg.chat_id, text; parse_mode = parse_mode)
-        catch err
-            code = _error_code(err)
-            if parse_mode == "HTML" && code == 400
-                @warn "telegram HTML send failed; retrying as plain text" chat_id=msg.chat_id message_id=msg.message_id
-                return send_message(client, msg.chat_id, raw_text; parse_mode = nothing)
-            end
-            rethrow()
+        for idx in 2:length(chunks)
+            _send_telegram_chunk(client, msg.chat_id, chunks[idx], msg.format; log_msg_id = msg.message_id)
         end
+        return first_res
     end
 end
 
@@ -643,6 +793,32 @@ function send_direct(ch::TelegramChannel, chat_id, text::AbstractString; kwargs.
     disable_web_page_preview = get(kwargs, :disable_web_page_preview, false)
     return send_message(
         ch.client, chat_id, String(text);
+        parse_mode = parse_mode,
+        disable_web_page_preview = Bool(disable_web_page_preview),
+    )
+end
+
+supports_editing(::TelegramChannel) = true
+
+function _extract_telegram_message_id(res)
+    res === nothing && return nothing
+    if res isa AbstractDict
+        if haskey(res, :message_id) && res[:message_id] !== nothing
+            return string(res[:message_id])
+        elseif haskey(res, "message_id") && res["message_id"] !== nothing
+            return string(res["message_id"])
+        end
+    end
+    return nothing
+end
+
+extract_message_id(::TelegramChannel, send_result) = _extract_telegram_message_id(send_result)
+
+function edit_direct(ch::TelegramChannel, chat_id, message_id, text::AbstractString; kwargs...)
+    parse_mode = get(kwargs, :parse_mode, nothing)
+    disable_web_page_preview = get(kwargs, :disable_web_page_preview, false)
+    return edit_message(
+        ch.client, chat_id, message_id, String(text);
         parse_mode = parse_mode,
         disable_web_page_preview = Bool(disable_web_page_preview),
     )
@@ -754,6 +930,20 @@ function send_direct(ch::TelegramWebhookChannel, chat_id, text::AbstractString; 
     disable_web_page_preview = get(kwargs, :disable_web_page_preview, false)
     return send_message(
         ch.client, chat_id, String(text);
+        parse_mode = parse_mode,
+        disable_web_page_preview = Bool(disable_web_page_preview),
+    )
+end
+
+supports_editing(::TelegramWebhookChannel) = true
+
+extract_message_id(::TelegramWebhookChannel, send_result) = _extract_telegram_message_id(send_result)
+
+function edit_direct(ch::TelegramWebhookChannel, chat_id, message_id, text::AbstractString; kwargs...)
+    parse_mode = get(kwargs, :parse_mode, nothing)
+    disable_web_page_preview = get(kwargs, :disable_web_page_preview, false)
+    return edit_message(
+        ch.client, chat_id, message_id, String(text);
         parse_mode = parse_mode,
         disable_web_page_preview = Bool(disable_web_page_preview),
     )

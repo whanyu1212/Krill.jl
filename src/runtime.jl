@@ -1,6 +1,7 @@
 module RuntimeModule
 
 using Dates
+using UUIDs
 
 using ..Types: InboundMessage, OutboundMessage, message_text
 using ..MessageHub: MessageHubState, try_publish_inbound!
@@ -20,7 +21,7 @@ using ..PromptContext: DEFAULT_BOOTSTRAP_DOCS, load_bootstrap_docs, make_prompt_
 using ..LLM: AbstractLLMProvider, OpenAIProvider, GeminiProvider, GeminiOpenAICompatProvider, make_llm_processor
 using ..AgentModule: RetryConfig, AgentHooks, Agent,
     MemoryConfig, BuiltinToolsConfig, SkillsConfig, ClaudeCodeConfig, CodexConfig,
-    PromptContextConfig, SubagentConfig, ClawHubConfig
+    PromptContextConfig, SubagentConfig, ClawHubConfig, StreamingConfig
 using ..MemoryConsolidation: make_memory_consolidator
 using ..BuiltinTools: register_builtin_tools!, register_cron_tools!, set_cron_context!
 using ..Cron
@@ -29,6 +30,7 @@ using ..Subagent: SubagentManager, register_spawn_tools!, set_spawn_context!, ca
 using ..MCP: MCPServer, MCPConnectionSet, connect, connect_mcp_servers!, close!
 using ..ClawHub: ClawHubClient, SkillStore, ValidationPolicy,
     register_clawhub_tools!, default_policy, verified_root
+using ..Streaming: LiveTurnStream, on_tool_start!, on_tool_done!, on_text_delta!, stream_message_id
 
 using ..Channels.Telegram: TelegramClient, TelegramChannel, TelegramWebhookChannel,
     run_polling, normalize_update, make_telegram_sender, send_chat_action, send_message
@@ -588,21 +590,34 @@ function RuntimeState(
     end
 
     try
-        processor = make_llm_processor(provider;
-            system_prompt = system_prompt_for_processor,
-            instructions_builder = instructions_builder,
-            memory_store = memory_store_for_processor,
-            global_memory_store = global_memory_store,
-            max_context_tokens = agent.max_context_tokens,
-            reasoning = agent.llm_reasoning,
-            tools = tools_for_processor,
-            tool_registry = resolved_tool_registry,
-            tool_choice = agent.llm_tool_choice,
-            include = agent.llm_include,
-            stream = agent.llm_stream,
-            parallel_tool_calls = agent.llm_parallel_tool_calls,
-            max_output_tokens = agent.llm_max_output_tokens,
-            tool_progress = (msg, tool_name, arguments) -> begin
+        active_streams = Dict{UUID,LiveTurnStream}()
+        active_streams_lock = ReentrantLock()
+        streaming_cfg = agent.streaming
+
+        function _get_turn_stream!(msg::InboundMessage)
+            ch = get(channel_map, msg.channel, nothing)
+            ch === nothing && return nothing
+            return lock(active_streams_lock) do
+                get!(active_streams, msg.message_id) do
+                    LiveTurnStream(
+                        ch,
+                        msg.chat_id;
+                        min_edit_interval_s = streaming_cfg.edit_interval_s,
+                        show_tool_progress = streaming_cfg.show_tool_progress,
+                        cursor = streaming_cfg.cursor,
+                    )
+                end
+            end
+        end
+
+        tool_progress_cb = if streaming_cfg.enable
+            (msg, tool_name, arguments) -> begin
+                s = _get_turn_stream!(msg)
+                s === nothing || on_tool_start!(s, tool_name, arguments)
+                return nothing
+            end
+        else
+            (msg, tool_name, arguments) -> begin
                 ch = get(channel_map, msg.channel, nothing)
                 ch === nothing && return nothing
                 arguments_text = if haskey(arguments, "task")
@@ -621,7 +636,7 @@ function RuntimeState(
                     "task arguments"
                 end
                 if length(arguments_text) > 100
-                    arguments_text = arguments_text[1:100] * "…"
+                    arguments_text = String(first(arguments_text, 100)) * "…"
                 end
                 try
                     send_direct(ch, msg.chat_id,
@@ -632,7 +647,58 @@ function RuntimeState(
                     @debug "Tool progress notification failed" exception=e
                 end
                 return nothing
-            end,
+            end
+        end
+
+        tool_result_progress_cb = if streaming_cfg.enable
+            (msg, tool_name, ok, duration_ms) -> begin
+                s = _get_turn_stream!(msg)
+                s === nothing || on_tool_done!(s, tool_name, ok, duration_ms)
+                return nothing
+            end
+        else
+            nothing
+        end
+
+        on_delta_cb = if streaming_cfg.enable
+            (msg, delta) -> begin
+                s = _get_turn_stream!(msg)
+                s === nothing || on_text_delta!(s, delta)
+                return nothing
+            end
+        else
+            nothing
+        end
+
+        stream_msg_id_cb = if streaming_cfg.enable
+            (msg) -> begin
+                s = lock(active_streams_lock) do
+                    pop!(active_streams, msg.message_id, nothing)
+                end
+                s === nothing ? nothing : stream_message_id(s)
+            end
+        else
+            nothing
+        end
+
+        raw_processor = make_llm_processor(provider;
+            system_prompt = system_prompt_for_processor,
+            instructions_builder = instructions_builder,
+            memory_store = memory_store_for_processor,
+            global_memory_store = global_memory_store,
+            max_context_tokens = agent.max_context_tokens,
+            reasoning = agent.llm_reasoning,
+            tools = tools_for_processor,
+            tool_registry = resolved_tool_registry,
+            tool_choice = agent.llm_tool_choice,
+            include = agent.llm_include,
+            stream = agent.llm_stream || streaming_cfg.enable,
+            parallel_tool_calls = agent.llm_parallel_tool_calls,
+            max_output_tokens = agent.llm_max_output_tokens,
+            tool_progress = tool_progress_cb,
+            tool_result_progress = tool_result_progress_cb,
+            on_delta = on_delta_cb,
+            stream_message_id = stream_msg_id_cb,
             max_tool_iterations = agent.max_tool_iterations,
             max_tool_output_chars = agent.max_tool_output_chars,
             allowed_tools = agent.allowed_tools,
@@ -642,6 +708,20 @@ function RuntimeState(
             hooks = agent.hooks,
             retry = agent.retry,
         )
+
+        processor = if streaming_cfg.enable
+            (msg, history) -> begin
+                try
+                    return raw_processor(msg, history)
+                finally
+                    lock(active_streams_lock) do
+                        delete!(active_streams, msg.message_id)
+                    end
+                end
+            end
+        else
+            raw_processor
+        end
 
         if memory_store_for_processor !== nothing && agent.memory.enable_consolidation
             after_process = make_memory_consolidator(

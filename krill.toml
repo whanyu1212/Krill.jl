@@ -51,6 +51,9 @@ allow_from = ["*"]              # Discord user snowflakes, or "*" for everyone
 workspace                     = "context"
 data_dir                      = "$KRILL_DATA_DIR"
 builtin_restrict_to_workspace = false
+stream                        = true
+stream_edit_interval_s        = 0.7
+stream_show_tool_progress     = true
 
 # ---------------------------------------------------------------------------
 # Profile — agent identity and tool toggles

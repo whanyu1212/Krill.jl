@@ -112,6 +112,7 @@ function _execute_tool_calls(
     calls::Vector{LLMToolCall};
     max_tool_output_chars::Int,
     tool_progress::Union{Nothing,Function} = nothing,
+    tool_result_progress::Union{Nothing,Function} = nothing,
     allowed_tools::Union{Nothing,Set{String}} = nothing,
     session_key::String = "",
     tool_cache::Union{Nothing,Dict{UInt64,Tuple{String,Bool}}} = nothing,
@@ -212,6 +213,15 @@ function _execute_tool_calls(
                         _safe_call(hooks.on_tool_result, "on_tool_result hook", nothing, call.name, result_text)
                     end
                 end
+
+                _safe_call(
+                    tool_result_progress,
+                    "tool result progress hook",
+                    nothing,
+                    call.name,
+                    !is_error,
+                    round(Int, duration_ms),
+                )
 
                 # Store in cache
                 if cache_key !== nothing
@@ -432,6 +442,8 @@ function _chat_with_tool_loop(
     metadata::Union{Nothing,Dict{String,Any}} = nothing,
     tool_registry::Union{Nothing,ToolRegistry} = nothing,
     tool_progress::Union{Nothing,Function} = nothing,
+    tool_result_progress::Union{Nothing,Function} = nothing,
+    on_delta::Union{Nothing,Function} = nothing,
     stop_check::Union{Nothing,Function} = nothing,
     max_tool_iterations::Int = 10,
     max_tool_output_chars::Int = 8_000,
@@ -459,6 +471,7 @@ function _chat_with_tool_loop(
         parallel_tool_calls = parallel_tool_calls,
         metadata = metadata,
         retry_config = retry_config,
+        on_delta = on_delta,
     )
     _log_llm_response(provider, response, session_key)
 
@@ -485,10 +498,11 @@ function _chat_with_tool_loop(
         max_output_tokens = max_output_tokens,
         temperature = temperature,
         top_p = top_p,
-        stream = false,
+        stream = stream,
         parallel_tool_calls = parallel_tool_calls,
         metadata = metadata,
         retry_config = retry_config,
+        on_delta = on_delta,
     )
 
     # Provider-specific state for continuation
@@ -503,6 +517,7 @@ function _chat_with_tool_loop(
             current.tool_calls;
             max_tool_output_chars = max_tool_output_chars,
             tool_progress = tool_progress,
+            tool_result_progress = tool_result_progress,
             allowed_tools = allowed_tools,
             session_key = session_key,
             tool_cache = tool_cache,

@@ -222,6 +222,38 @@ function _post_codex_responses(provider::CodexProvider, payload::Dict{String,Any
     end
 end
 
+function _post_responses_stream(
+    provider::OpenAIProvider,
+    payload::Dict{String,Any},
+    on_line::Function;
+    retry_config = nothing,
+)
+    return _post_json_stream(provider, "/responses", payload, on_line; retry_config = retry_config)
+end
+
+function _post_codex_responses_stream(
+    provider::CodexProvider,
+    payload::Dict{String,Any},
+    on_line::Function;
+    retry_config = nothing,
+)
+    _ensure_codex_token!(provider)
+    try
+        return _post_json_stream(provider, "/responses", payload, on_line; retry_config = retry_config)
+    catch e
+        if e isa OpenAIAPIError && e.code == 401
+            has_rt = lock(provider.auth_lock) do
+                provider.refresh_token !== nothing && !isempty(provider.refresh_token)
+            end
+            if has_rt
+                _refresh_codex_tokens!(provider; force = true)
+                return _post_json_stream(provider, "/responses", payload, on_line; retry_config = retry_config)
+            end
+        end
+        rethrow()
+    end
+end
+
 function _post_generate_content(
     provider::GeminiProvider,
     model::AbstractString,
@@ -232,12 +264,38 @@ function _post_generate_content(
     return _post_json(provider, "/models/$(model_name):generateContent", payload; retry_config = retry_config)
 end
 
+function _post_generate_content_stream(
+    provider::GeminiProvider,
+    model::AbstractString,
+    payload::Dict{String,Any},
+    on_line::Function;
+    retry_config = nothing,
+)
+    model_name = startswith(String(model), "models/") ? String(model)[8:end] : String(model)
+    return _post_json_stream(
+        provider,
+        "/models/$(model_name):streamGenerateContent?alt=sse",
+        payload,
+        on_line;
+        retry_config = retry_config,
+    )
+end
+
 function _post_chat_completions(
     provider::_ChatCompletionsProvider,
     payload::Dict{String,Any};
     retry_config = nothing,
 )
     return _post_json(provider, "/chat/completions", payload; retry_config = retry_config)
+end
+
+function _post_chat_completions_stream(
+    provider::_ChatCompletionsProvider,
+    payload::Dict{String,Any},
+    on_line::Function;
+    retry_config = nothing,
+)
+    return _post_json_stream(provider, "/chat/completions", payload, on_line; retry_config = retry_config)
 end
 
 function _post_json(
@@ -296,6 +354,143 @@ function _post_json(
         end
 
         @error "LLM call failed" path=path status=err.code message=err.description
+        throw(err)
+    end
+
+    last_error === nothing || throw(last_error)
+    error("unreachable")
+end
+
+function _stream_headers(headers::Vector{Pair{String,String}})
+    out = copy(headers)
+    has_accept = any(p -> lowercase(p.first) == "accept", out)
+    has_accept || push!(out, "Accept" => "text/event-stream")
+    return out
+end
+
+function _drain_sse_stream!(http_io, raw_buf::IOBuffer, on_line::Function, emitted_any::Ref{Bool})
+    pending = UInt8[]
+    while !eof(http_io)
+        chunk = readavailable(http_io)
+        isempty(chunk) && continue
+        write(raw_buf, chunk)
+        append!(pending, chunk)
+        start_idx = 1
+        while true
+            nl = findnext(==(UInt8('\n')), pending, start_idx)
+            nl === nothing && break
+            line = String(pending[start_idx:(nl - 1)])
+            emitted_any[] = true
+            on_line(line)
+            start_idx = nl + 1
+        end
+        if start_idx > 1
+            deleteat!(pending, 1:(start_idx - 1))
+        end
+    end
+    if !isempty(pending)
+        emitted_any[] = true
+        on_line(String(pending))
+    end
+    return nothing
+end
+
+"""
+    _post_json_stream(provider, path, payload, on_line; retry_config=nothing) -> String
+
+POST JSON and invoke `on_line(line::String)` incrementally as SSE lines arrive.
+Uses `HTTP.open` for real TCP streaming when `provider.request === HTTP.request`,
+and replays lines from the returned body when a custom/mock `provider.request` is injected.
+Returns the complete accumulated raw body string.
+"""
+function _post_json_stream(
+    provider::AbstractLLMProvider,
+    path::AbstractString,
+    payload::Dict{String,Any},
+    on_line::Function;
+    retry_config = nothing,
+)
+    # Mock/custom request transport: fetch response body and replay lines incrementally
+    if provider.request !== HTTP.request
+        raw = _post_json(provider, path, payload; retry_config = retry_config)
+        for raw_line in split(raw, '\n')
+            on_line(String(raw_line))
+        end
+        return raw
+    end
+
+    method = "POST $(path)"
+    base_url = getproperty(provider, :base_url)
+    url = "$(base_url)$(path)"
+    headers = _stream_headers(_api_headers(provider))
+    body = JSON3.write(payload)
+    if !any(p -> lowercase(p.first) == "content-length", headers)
+        push!(headers, "Content-Length" => string(ncodeunits(body)))
+    end
+
+    attempts = if retry_config !== nothing
+        retry_config.max_retries + 1
+    else
+        _provider_retries(provider) + 1
+    end
+    last_error = nothing
+
+    for attempt in 1:attempts
+        status = 0
+        raw_buf = IOBuffer()
+        emitted_any = Ref(false)
+        stream_err = nothing
+
+        try
+            HTTP.open("POST", url, headers; status_exception = false) do http_io
+                write(http_io, body)
+                HTTP.closewrite(http_io)
+                resp = HTTP.startread(http_io)
+                status = Int(resp.status)
+                if status >= 200 && status < 300
+                    _drain_sse_stream!(http_io, raw_buf, on_line, emitted_any)
+                else
+                    write(raw_buf, read(http_io, String))
+                end
+            end
+        catch e
+            stream_err = e
+        end
+
+        if stream_err !== nothing
+            if !emitted_any[] && attempt < attempts
+                _retry_sleep(attempt, retry_config, provider)
+                continue
+            end
+            throw(stream_err)
+        end
+
+        raw_body = String(take!(raw_buf))
+        if status >= 200 && status < 300
+            attempt > 1 && @info "LLM stream succeeded after retry" path=path attempt=attempt
+            return raw_body
+        end
+
+        retriable = if retry_config !== nothing
+            status in retry_config.retriable_status_codes
+        else
+            _is_retriable_status(status)
+        end
+        err = OpenAIAPIError(
+            method,
+            _extract_error_description(raw_body, "HTTP status $(status)"),
+            status,
+            retriable,
+        )
+        last_error = err
+
+        if retriable && attempt < attempts
+            @warn "LLM stream failed, retrying" path=path attempt=attempt status=err.code message=err.description
+            _retry_sleep(attempt, retry_config, provider)
+            continue
+        end
+
+        @error "LLM stream failed" path=path status=err.code message=err.description
         throw(err)
     end
 

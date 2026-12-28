@@ -40,6 +40,7 @@ function chat_completion(
     metadata::Union{Nothing,Dict{String,Any}} = nothing,
     previous_response_id::Union{Nothing,AbstractString} = nothing,
     retry_config = nothing,
+    on_delta::Union{Nothing,Function} = nothing,
 )
     payload = Dict{String,Any}(
         "model" => isnothing(model) ? provider.model : String(model),
@@ -63,6 +64,9 @@ function chat_completion(
     )
     if stream
         payload["stream"] = true
+        parser = _ResponsesSSEParser("POST /responses"; on_delta = on_delta)
+        _post_responses_stream(provider, payload, line -> _feed_sse_line!(parser, line); retry_config = retry_config)
+        return _finish_sse(parser)
     end
 
     body = _post_responses(provider, payload; retry_config = retry_config)
@@ -86,12 +90,12 @@ function chat_completion(
     metadata::Union{Nothing,Dict{String,Any}} = nothing,
     previous_response_id::Union{Nothing,AbstractString} = nothing,
     retry_config = nothing,
+    on_delta::Union{Nothing,Function} = nothing,
 )
     include === nothing || @debug "Gemini native API ignores `include` field"
     parallel_tool_calls === nothing || @debug "Gemini native API ignores `parallel_tool_calls` field"
     metadata === nothing || @debug "Gemini native API ignores `metadata` field"
     previous_response_id === nothing || @debug "Gemini native API ignores `previous_response_id` field"
-    stream && @debug "Gemini native API streaming not yet wired; using non-streaming generateContent"
 
     effective_model = isnothing(model) ? provider.model : String(model)
     contents = if input isa AbstractString
@@ -141,6 +145,19 @@ function chat_completion(
         ),
     )
 
+    if stream && on_delta !== nothing
+        endpoint = "POST /models/$(effective_model):streamGenerateContent"
+        parser = _GeminiSSEParser(provider, endpoint; on_delta = on_delta)
+        _post_generate_content_stream(
+            provider,
+            effective_model,
+            payload,
+            line -> _feed_sse_line!(parser, line);
+            retry_config = retry_config,
+        )
+        return _finish_sse(parser)
+    end
+
     body = _post_generate_content(provider, effective_model, payload; retry_config = retry_config)
     return _parse_and_build_response(provider, body, "POST /models/$(effective_model):generateContent")
 end
@@ -162,6 +179,7 @@ function chat_completion(
     metadata::Union{Nothing,Dict{String,Any}} = nothing,
     previous_response_id::Union{Nothing,AbstractString} = nothing,
     retry_config = nothing,
+    on_delta::Union{Nothing,Function} = nothing,
 )
     include === nothing || @debug "OpenAI-compatible chat/completions ignores `include` field"
     previous_response_id === nothing || @debug "OpenAI-compatible chat/completions ignores `previous_response_id` field"
@@ -205,6 +223,14 @@ function chat_completion(
     end
     if stream
         payload["stream"] = true
+        parser = _ChatSSEParser(provider, "POST /chat/completions"; on_delta = on_delta)
+        _post_chat_completions_stream(
+            provider,
+            payload,
+            line -> _feed_sse_line!(parser, line);
+            retry_config = retry_config,
+        )
+        return _finish_sse(parser)
     end
 
     body = _post_chat_completions(provider, payload; retry_config = retry_config)
@@ -228,6 +254,7 @@ function chat_completion(
     metadata::Union{Nothing,Dict{String,Any}} = nothing,
     previous_response_id::Union{Nothing,AbstractString} = nothing,
     retry_config = nothing,
+    on_delta::Union{Nothing,Function} = nothing,
 )
     include === nothing || @debug "Codex subscription backend ignores `include` field"
     previous_response_id === nothing ||
@@ -267,6 +294,7 @@ function chat_completion(
     _maybe_add!(payload, "tool_choice", tool_choice)
     _maybe_add!(payload, "parallel_tool_calls", parallel_tool_calls)
 
-    body = _post_codex_responses(provider, payload; retry_config = retry_config)
-    return _parse_codex_sse_response(body, "POST /responses")
+    parser = _ResponsesSSEParser("POST /responses"; on_delta = on_delta)
+    _post_codex_responses_stream(provider, payload, line -> _feed_sse_line!(parser, line); retry_config = retry_config)
+    return _finish_sse(parser)
 end
