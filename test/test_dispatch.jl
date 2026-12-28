@@ -608,6 +608,30 @@ end
         @test evt.error isa Exception
     end
 
+    @testset "Issue #29: timed-out sender does not retry and send duplicates" begin
+        hub = make_hub()
+        events = DispatchEvent[]
+        completed_sends = Threads.Atomic{Int}(0)
+        mgr = make_manager(hub; on_dispatch = evt -> push!(events, evt))
+
+        register_sender!(mgr, :test, msg -> begin
+            sleep(0.25)  # slower than 80ms timeout, then finishes delivery
+            Threads.atomic_add!(completed_sends, 1)
+        end)
+
+        start_dispatch!(mgr)
+        publish_outbound!(hub, make_msg(delivery_policy = DeliveryPolicy(max_retries = 2, timeout_ms = 80)))
+        sleep(0.6)
+        stop_dispatch!(mgr)
+
+        @test length(events) == 1
+        @test events[1].outcome == :failed
+        @test events[1].attempts == 1
+        @test occursin("timeout", lowercase(sprint(showerror, events[1].error)))
+        # Original slow sender completed once, and no retry produced a duplicate send
+        @test completed_sends[] == 1
+    end
+
     # ============================================================================
     # flush_dead_letters! resets counters
     # ============================================================================

@@ -66,40 +66,58 @@ take_outbound!(hub::MessageHubState) = take!(hub.outbound)
     try_publish_inbound!(hub, msg) -> Bool
 
 Non-blocking enqueue. Returns `true` if the message was published, `false` if the
-inbound queue is full. Safe for single-producer use.
+inbound queue is full or closed. Safe for concurrent producers.
 """
 function try_publish_inbound!(hub::MessageHubState, msg::InboundMessage)
     ch = hub.inbound
-    Base.n_avail(ch) < ch.sz_max || return false
-    put!(ch, msg)
-    return true
+    lock(ch) do
+        isopen(ch) || return false
+        Base.n_avail(ch) < ch.sz_max || return false
+        put!(ch, msg)
+        return true
+    end
 end
 
 """
     try_publish_outbound!(hub, msg) -> Bool
 
 Non-blocking enqueue. Returns `true` if the message was published, `false` if the
-outbound queue is full. Safe for single-producer use.
+outbound queue is full or closed. Safe for concurrent producers.
 """
 function try_publish_outbound!(hub::MessageHubState, msg::OutboundMessage)
     ch = hub.outbound
-    Base.n_avail(ch) < ch.sz_max || return false
-    put!(ch, msg)
-    return true
+    lock(ch) do
+        isopen(ch) || return false
+        Base.n_avail(ch) < ch.sz_max || return false
+        put!(ch, msg)
+        return true
+    end
 end
 
 """
     try_take_inbound!(hub) -> Union{InboundMessage, Nothing}
 
 Non-blocking dequeue. Returns `nothing` if the inbound queue is empty.
+Safe for concurrent consumers.
 """
-try_take_inbound!(hub::MessageHubState) = isready(hub.inbound) ? take!(hub.inbound) : nothing
+function try_take_inbound!(hub::MessageHubState)
+    ch = hub.inbound
+    lock(ch) do
+        return isready(ch) ? take!(ch) : nothing
+    end
+end
 
 """
     try_take_outbound!(hub) -> Union{OutboundMessage, Nothing}
 
 Non-blocking dequeue. Returns `nothing` if the outbound queue is empty.
+Safe for concurrent consumers.
 """
-try_take_outbound!(hub::MessageHubState) = isready(hub.outbound) ? take!(hub.outbound) : nothing
+function try_take_outbound!(hub::MessageHubState)
+    ch = hub.outbound
+    lock(ch) do
+        return isready(ch) ? take!(ch) : nothing
+    end
+end
 
 end

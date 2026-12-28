@@ -14,7 +14,7 @@ function _cron_add_impl(args::Dict{String,Any}; cron_service::CronService, from_
     end
 
     once = get(args, "once", false) === true
-    ctx = _CRON_CONTEXT[]
+    ctx = _get_cron_context()
     job = CronJob(
         label = label,
         schedule = schedule,

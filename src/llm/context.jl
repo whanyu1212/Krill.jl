@@ -106,12 +106,44 @@ function _append_memory_instructions(
     return base * "\n\n---\n\n" * memory_section
 end
 
+function _slice_max_bytes(s::String, max_bytes::Int)
+    max_bytes <= 0 && return ""
+    ncodeunits(s) <= max_bytes && return s
+    last_good = 0
+    i = firstindex(s)
+    while i <= ncodeunits(s)
+        ni = nextind(s, i)
+        if ni - 1 > max_bytes
+            break
+        end
+        last_good = i
+        i = ni
+    end
+    return last_good == 0 ? "" : s[1:last_good]
+end
+
+function _truncate_to_token_budget(text::AbstractString, max_tokens::Int)
+    max_tokens <= 0 && return ""
+    s = String(text)
+    _estimate_tokens(s) <= max_tokens && return s
+    max_bytes = 4 * max_tokens
+    suffix = "\n\n[truncated]"
+    if max_bytes <= ncodeunits(suffix)
+        return _slice_max_bytes(s, max_bytes)
+    end
+    prefix = _slice_max_bytes(s, max_bytes - ncodeunits(suffix))
+    return prefix * suffix
+end
+
 """
     build_context(system_prompt, history, current_msg; max_context_tokens=8_000, memory_text=nothing, history_summarizer=nothing)
 
 Build a Responses API `input` message array from session history and the current message.
-Oldest turns are dropped when the estimated token budget is exceeded; if a
-`history_summarizer` is provided, dropped turns are summarized and prepended to instructions.
+Budgets the full prompt instruction stack (system prompt, bootstrap docs, skills, memory)
+together with selected messages against `max_context_tokens`. Oversized instructions are
+truncated before message selection, and oldest turns are dropped when the remaining budget
+is exceeded; if a `history_summarizer` is provided, dropped turns are summarized and
+appended within the remaining budget.
 Returns a named tuple `(instructions, messages)`.
 """
 function build_context(
@@ -140,7 +172,24 @@ function build_context(
         "content" => current_content,
     )
 
-    used = _estimate_content_tokens(current_content)
+    current_tokens = _estimate_content_tokens(current_content)
+    instruction_budget = max(0, max_context_tokens - current_tokens)
+
+    if instructions !== nothing
+        instr_tokens = _estimate_tokens(instructions)
+        if instr_tokens > instruction_budget
+            @warn "instructions exceed context token budget; truncating" instructions_tokens=instr_tokens budget_tokens=instruction_budget max_context_tokens=max_context_tokens
+            if instruction_budget == 0
+                instructions = nothing
+            else
+                truncated = _truncate_to_token_budget(instructions, instruction_budget)
+                instructions = isempty(truncated) ? nothing : truncated
+            end
+        end
+    end
+
+    instructions_tokens = instructions === nothing ? 0 : _estimate_tokens(instructions)
+    used = instructions_tokens + current_tokens
     selected = Dict{String,Any}[]
     dropped = TurnRecord[]
 
@@ -159,7 +208,7 @@ function build_context(
     reverse!(dropped)
 
     # If turns were dropped and a summarizer is available, summarize them
-    # and prepend as a context note in the instructions
+    # and append as a context note within the remaining token budget.
     if !isempty(dropped) && history_summarizer !== nothing
         summary = try
             history_summarizer(dropped)
@@ -168,8 +217,17 @@ function build_context(
             nothing
         end
         if summary !== nothing && !isempty(strip(summary))
-            summary_block = "\n\n## Earlier Conversation Summary\nThe following is a summary of earlier conversation that no longer fits in the context window:\n\n$(strip(summary))"
-            instructions = instructions === nothing ? strip(summary_block) : instructions * summary_block
+            summary_budget = max(0, max_context_tokens - used)
+            if summary_budget > 0
+                summary_block = "\n\n## Earlier Conversation Summary\nThe following is a summary of earlier conversation that no longer fits in the context window:\n\n$(strip(summary))"
+                if instructions === nothing
+                    candidate = strip(summary_block)
+                    instructions = _truncate_to_token_budget(candidate, summary_budget)
+                else
+                    candidate = _truncate_to_token_budget(summary_block, summary_budget)
+                    isempty(candidate) || (instructions = instructions * candidate)
+                end
+            end
         end
     end
 

@@ -16,7 +16,11 @@ export DurableQueueState,
 """
     DurableQueueState(; wal_path, auto_compact_threshold=1000)
 
-Append-only WAL (write-ahead log) for crash-recoverable message queuing.
+Standalone append-only WAL (write-ahead log) primitive for crash-recoverable message queuing.
+
+> **Status:** Experimental standalone API — `DurableQueueState` is **not** wired into
+> `RuntimeState` message processing by default (runtime queues are currently in-memory).
+> Callers that want WAL durability can drive `enqueue!`, `ack!`, and `replay` directly.
 
 Each entry is a JSONL line with `op` = `"enqueue"` or `"ack"`.
 On startup, call `replay(dq)` to recover unacked messages.

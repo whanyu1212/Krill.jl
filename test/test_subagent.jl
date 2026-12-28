@@ -459,6 +459,87 @@ end
 
         wait_for_task(mgr, task_id)
     end
+
+    @testset "Issue #31: overlapping sessions isolate spawn and cron_add routing context" begin
+        mgr, _ = make_test_manager()
+        cron_svc = CronService(workspace = mktempdir(), publish_fn = _ -> true)
+        registry = ToolRegistry()
+        register_spawn_tools!(registry, mgr)
+        register_cron_tools!(registry, cron_svc)
+
+        both_set = Threads.Atomic{Int}(0)
+        go_event = Threads.Event()
+
+        t1 = Threads.@spawn begin
+            set_spawn_context!(:telegram, "session_A", "chat_A")
+            set_cron_context!(:telegram, "session_A", "chat_A")
+            if Threads.atomic_add!(both_set, 1) + 1 == 2
+                notify(go_event)
+            else
+                wait(go_event)
+            end
+            dispatch_tool(registry, "spawn", Dict{String,Any}("task" => "task A", "label" => "A"))
+            dispatch_tool(
+                registry,
+                "cron_add",
+                Dict{String,Any}(
+                    "label" => "cron_A",
+                    "schedule_type" => "interval",
+                    "schedule_value" => "60s",
+                    "task" => "ping A",
+                ),
+            )
+        end
+
+        t2 = Threads.@spawn begin
+            set_spawn_context!(:discord, "session_B", "chat_B")
+            set_cron_context!(:discord, "session_B", "chat_B")
+            if Threads.atomic_add!(both_set, 1) + 1 == 2
+                notify(go_event)
+            else
+                wait(go_event)
+            end
+            dispatch_tool(registry, "spawn", Dict{String,Any}("task" => "task B", "label" => "B"))
+            dispatch_tool(
+                registry,
+                "cron_add",
+                Dict{String,Any}(
+                    "label" => "cron_B",
+                    "schedule_type" => "interval",
+                    "schedule_value" => "60s",
+                    "task" => "ping B",
+                ),
+            )
+        end
+
+        wait(t1)
+        wait(t2)
+
+        sub_tasks = list_subagents(mgr)
+        @test length(sub_tasks) == 2
+        st_a = only(filter(t -> t.label == "A", sub_tasks))
+        st_b = only(filter(t -> t.label == "B", sub_tasks))
+        @test st_a.origin_channel === :telegram
+        @test st_a.origin_session_key == "session_A"
+        @test st_a.origin_chat_id == "chat_A"
+        @test st_b.origin_channel === :discord
+        @test st_b.origin_session_key == "session_B"
+        @test st_b.origin_chat_id == "chat_B"
+
+        jobs = list_jobs(cron_svc)
+        job_a = only(filter(j -> j.label == "cron_A", jobs))
+        job_b = only(filter(j -> j.label == "cron_B", jobs))
+        @test job_a.channel === :telegram
+        @test job_a.session_key == "session_A"
+        @test job_a.chat_id == "chat_A"
+        @test job_b.channel === :discord
+        @test job_b.session_key == "session_B"
+        @test job_b.chat_id == "chat_B"
+
+        for st in sub_tasks
+            wait_for_task(mgr, st.id)
+        end
+    end
 end
 
 # ============================================================================

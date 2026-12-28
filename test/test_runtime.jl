@@ -57,7 +57,7 @@ if !KRILL_FAST_TESTS
                 request = mock_request,
             )
 
-            runtime = RuntimeState(TelegramChannel(client; poll_timeout = 0, poll_interval = 0.01);
+            runtime = RuntimeState(TelegramChannel(client; poll_timeout = 0, poll_interval = 0.01, allow_from = ["*"]);
                 hub = MessageHubState(inbound_capacity = 8, outbound_capacity = 8),
                 workspace = mktempdir(),
             )
@@ -129,7 +129,7 @@ if !KRILL_FAST_TESTS
                 request = mock_request,
             )
 
-            runtime = RuntimeState(TelegramChannel(client; poll_timeout = 0, poll_interval = 0.01);
+            runtime = RuntimeState(TelegramChannel(client; poll_timeout = 0, poll_interval = 0.01, allow_from = ["*"]);
                 workspace = mktempdir(),
             )
 
@@ -154,7 +154,10 @@ if !KRILL_FAST_TESTS
             )
 
             runtime =
-                RuntimeState(TelegramChannel(client; poll_timeout = 0, poll_interval = 0.01); workspace = mktempdir())
+                RuntimeState(
+                    TelegramChannel(client; poll_timeout = 0, poll_interval = 0.01, allow_from = ["*"]);
+                    workspace = mktempdir(),
+                )
 
             start!(runtime)
             sleep(0.1)
@@ -207,7 +210,7 @@ if !KRILL_FAST_TESTS
                 request = mock_request,
             )
 
-            runtime = RuntimeState(TelegramChannel(client; poll_timeout = 0, poll_interval = 0.01);
+            runtime = RuntimeState(TelegramChannel(client; poll_timeout = 0, poll_interval = 0.01, allow_from = ["*"]);
                 hub = MessageHubState(inbound_capacity = 1, outbound_capacity = 8),
                 workspace = mktempdir(),
             )

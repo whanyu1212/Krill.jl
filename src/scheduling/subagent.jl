@@ -378,13 +378,25 @@ function register_spawn_tools!(
     return defs
 end
 
-# Tool context: set by session consumer before each turn
-const _TOOL_CONTEXT = Ref{@NamedTuple{channel::Symbol,session_key::String,chat_id::String}}(
-    (channel = :system, session_key = "", chat_id = "")
-)
+# Task-local routing context for spawn tool (concurrency-safe across overlapping sessions)
+const _DEFAULT_SPAWN_CONTEXT = (channel = :system, session_key = "", chat_id = "")
+const _SPAWN_CONTEXT_TLS_KEY = :_krill_spawn_context
+
+function _get_spawn_context()
+    tls = task_local_storage()
+    if haskey(tls, _SPAWN_CONTEXT_TLS_KEY)
+        return tls[_SPAWN_CONTEXT_TLS_KEY]
+    end
+    if haskey(tls, :_krill_tool_routing_context)
+        return tls[:_krill_tool_routing_context]
+    end
+    return _DEFAULT_SPAWN_CONTEXT
+end
 
 function set_spawn_context!(channel::Symbol, session_key::AbstractString, chat_id::AbstractString)
-    _TOOL_CONTEXT[] = (channel = channel, session_key = String(session_key), chat_id = String(chat_id))
+    ctx = (channel = channel, session_key = String(session_key), chat_id = String(chat_id))
+    task_local_storage(_SPAWN_CONTEXT_TLS_KEY, ctx)
+    return ctx
 end
 
 function _spawn_impl(mgr::SubagentManager, args::Dict{String,Any})
@@ -392,7 +404,7 @@ function _spawn_impl(mgr::SubagentManager, args::Dict{String,Any})
     isempty(task) && return "Error: 'task' is required."
     label = get(args, "label", "")
 
-    ctx = _TOOL_CONTEXT[]
+    ctx = _get_spawn_context()
     return spawn_subagent!(mgr, task;
         label = label,
         origin_channel = ctx.channel,

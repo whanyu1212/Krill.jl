@@ -4,7 +4,7 @@ using TOML
 
 using ..ChannelInterface: AbstractChannel
 using ..LLM: AbstractLLMProvider, OpenAIProvider, GeminiProvider
-using ..MCP: MCPServer
+using ..MCP: MCPServer, _normalize_transport
 using ..AgentModule: Agent, AgentHooks,
     MemoryConfig, BuiltinToolsConfig, SkillsConfig,
     ClaudeCodeConfig, CodexConfig, PromptContextConfig, SubagentConfig,

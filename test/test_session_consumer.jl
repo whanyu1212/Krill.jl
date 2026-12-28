@@ -270,7 +270,7 @@
                 push!(replies, message_text(msg))
             end
 
-            @test any(r == "Stopped active assistant task." for r in replies)
+            @test any(r == "Stopped. The running task has been cancelled." for r in replies)
             @test any(r == "after stop" for r in replies)
             @test !any(r == "slow" for r in replies if r != "after stop")
         end

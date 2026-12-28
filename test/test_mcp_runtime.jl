@@ -532,7 +532,7 @@ if !KRILL_FAST_TESTS
                 max_retries = 0,
             )
 
-            runtime = RuntimeState(TelegramChannel(client; poll_timeout = 0, poll_interval = 0.01);
+            runtime = RuntimeState(TelegramChannel(client; poll_timeout = 0, poll_interval = 0.01, allow_from = ["*"]);
                 workspace = mktempdir(),
                 llm_provider = provider,
                 llm_enable_builtin_tools = false,

@@ -172,34 +172,37 @@ function make_llm_processor(
             (tool_name, arguments) -> tool_progress(msg, tool_name, arguments)
         end
 
-        response, tool_events = _chat_with_tool_loop(
-            provider,
-            ctx.messages;
-            instructions = ctx.instructions,
-            reasoning = reasoning,
-            tools = resolved_tools,
-            tool_choice = tool_choice,
-            include = include,
-            max_output_tokens = max_output_tokens,
-            temperature = temperature,
-            top_p = top_p,
-            stream = stream,
-            parallel_tool_calls = parallel_tool_calls,
-            metadata = metadata,
-            tool_registry = resolved_registry,
-            tool_progress = resolved_tool_progress,
-            stop_check = if stop_check === nothing
-                nothing
-            else
-                () -> stop_check(msg)
-            end,
-            max_tool_iterations = max_tool_iterations,
-            max_tool_output_chars = max_tool_output_chars,
-            allowed_tools = resolved_allowed,
-            session_key = msg.session_key,
-            hooks = hooks,
-            retry_config = retry,
-        )
+        routing_ctx = (channel = msg.channel, session_key = msg.session_key, chat_id = msg.chat_id)
+        response, tool_events = task_local_storage(:_krill_tool_routing_context, routing_ctx) do
+            _chat_with_tool_loop(
+                provider,
+                ctx.messages;
+                instructions = ctx.instructions,
+                reasoning = reasoning,
+                tools = resolved_tools,
+                tool_choice = tool_choice,
+                include = include,
+                max_output_tokens = max_output_tokens,
+                temperature = temperature,
+                top_p = top_p,
+                stream = stream,
+                parallel_tool_calls = parallel_tool_calls,
+                metadata = metadata,
+                tool_registry = resolved_registry,
+                tool_progress = resolved_tool_progress,
+                stop_check = if stop_check === nothing
+                    nothing
+                else
+                    () -> stop_check(msg)
+                end,
+                max_tool_iterations = max_tool_iterations,
+                max_tool_output_chars = max_tool_output_chars,
+                allowed_tools = resolved_allowed,
+                session_key = msg.session_key,
+                hooks = hooks,
+                retry_config = retry,
+            )
+        end
 
         usage = response.usage === nothing ? nothing : _usage_dict(response.usage)
         out_metadata = Dict{String,Any}()

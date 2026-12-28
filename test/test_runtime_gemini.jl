@@ -84,9 +84,10 @@ if !KRILL_FAST_TESTS
                 max_retries = 0,
             )
 
-            runtime = RuntimeState(TelegramChannel(client; poll_timeout = 0, poll_interval = 0.01);
+            runtime = RuntimeState(TelegramChannel(client; poll_timeout = 0, poll_interval = 0.01, allow_from = ["*"]);
                 hub = MessageHubState(inbound_capacity = 8, outbound_capacity = 8),
                 workspace = mktempdir(),
+                data_dir = mktempdir(),
                 llm_provider = provider,
                 llm_reasoning = Dict("effort" => "low"),
                 llm_tools = Any[Dict("type" => "function", "name" => "foo", "parameters" => Dict("type" => "object"))],
@@ -181,9 +182,10 @@ if !KRILL_FAST_TESTS
                 max_retries = 0,
             )
 
-            runtime = RuntimeState(TelegramChannel(client; poll_timeout = 0, poll_interval = 0.01);
+            runtime = RuntimeState(TelegramChannel(client; poll_timeout = 0, poll_interval = 0.01, allow_from = ["*"]);
                 hub = MessageHubState(inbound_capacity = 8, outbound_capacity = 8),
                 workspace = workspace,
+                data_dir = workspace,
                 llm_provider = provider,
                 llm_enable_builtin_tools = false,
                 llm_enable_builtin_skills = false,

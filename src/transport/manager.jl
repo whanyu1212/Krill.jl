@@ -182,7 +182,9 @@ function _attempt_send(sender::Function, msg::OutboundMessage; timeout_ms::Int)
         poll_s = max(0.001, min(0.01, timeout_s / 5))
         wait_result = timedwait(() -> istaskdone(task), timeout_s; pollint = poll_s)
         if wait_result == :timed_out
-            return (ok = false, retriable = true, error = ErrorException("send timeout after $(timeout_ms) ms"))
+            # Ambiguous timeout: the spawned sender task cannot be safely killed and may
+            # still complete delivery. Do not retry to avoid duplicate outbound sends.
+            return (ok = false, retriable = false, error = ErrorException("send timeout after $(timeout_ms) ms"))
         end
     end
 
@@ -307,8 +309,10 @@ function _dispatch_with_policy!(manager::ChannelManagerState, sender::Function, 
     end
 
     attempts = max(1, policy.max_retries + 1)
+    attempts_used = 0
     last_error = nothing
     for attempt in 1:attempts
+        attempts_used = attempt
         result = _attempt_send(sender, msg; timeout_ms = timeout_ms)
         if result.ok
             manager.delivered_count += 1
@@ -330,7 +334,7 @@ function _dispatch_with_policy!(manager::ChannelManagerState, sender::Function, 
     elapsed = round(Int, (time() - t0) * 1000)
     manager.failed_count += 1
     _record_dead_letter!(manager, msg, "send_failed"; error = last_error)
-    _emit_dispatch_event!(manager, msg, :failed, "send_failed", attempts, elapsed; error = last_error)
+    _emit_dispatch_event!(manager, msg, :failed, "send_failed", attempts_used, elapsed; error = last_error)
     @error "channel sender failed" message_id=msg.message_id correlation_id=msg.correlation_id channel=msg.channel session_key=msg.session_key chat_id=msg.chat_id error=last_error
     return false
 end
