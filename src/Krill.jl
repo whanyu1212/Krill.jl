@@ -78,6 +78,7 @@ using .ChannelInterface: AbstractChannel, ChannelState,
     channel_name, make_sender, normalize,
     start_channel!, stop_channel!, send_typing, send_direct,
     edit_direct, supports_editing, extract_message_id,
+    hydrate_media, send_media_direct,
     register_channel!, make_inbound_handler
 
 using .Sessions: SessionStore, TurnRecord,
@@ -130,7 +131,7 @@ using .LLM: AbstractLLMProvider,
     OpenAICompatProvider, CodexProvider,
     default_codex_auth_path, load_codex_auth,
     OpenAIAPIError, LLMToolCall, LLMUsage, LLMResponse,
-    build_context, chat_completion, make_llm_processor
+    build_context, chat_completion, transcribe_audio, make_llm_processor
 
 using .MemoryConsolidation: MemoryConsolidatorConfig,
     estimate_turn_tokens, estimate_turns_tokens,
@@ -151,15 +152,17 @@ using .DurableQueue: DurableQueueState,
 using .AgentModule: RetryConfig, AgentHooks, Agent,
     MemoryConfig, BuiltinToolsConfig, SkillsConfig,
     ClaudeCodeConfig, CodexConfig, PromptContextConfig, SubagentConfig,
-    ClawHubConfig, StreamingConfig
+    ClawHubConfig, StreamingConfig, MultimodalConfig
 
 using .Channels: Telegram, TelegramClient, TelegramAPIError,
     TelegramChannel, TelegramWebhookChannel,
-    get_updates, send_message, edit_message, run_polling,
+    get_updates, get_file, download_file, send_message, edit_message,
+    send_photo, send_document, send_voice, send_audio, run_polling,
     send_chat_action, set_webhook, delete_webhook,
     normalize_update, make_telegram_sender,
     Discord, DiscordClient, DiscordAPIError, DiscordChannel,
-    discord_send_message, discord_edit_message, discord_trigger_typing
+    discord_send_message, discord_edit_message, discord_send_file,
+    discord_download_attachment, discord_trigger_typing
 
 using .Streaming: LiveTurnStream,
     format_tool_args_summary, render_stream_preview,
@@ -204,6 +207,7 @@ export # ─── Submodules ───
     channel_name, make_sender, normalize,
     start_channel!, stop_channel!, send_typing, send_direct,
     edit_direct, supports_editing, extract_message_id,
+    hydrate_media, send_media_direct,
     register_channel!, make_inbound_handler,
     ChannelManagerState, DispatchEvent,
     register_sender!, start_dispatch!, stop_dispatch!,
@@ -262,7 +266,7 @@ export # ─── Submodules ───
     OpenAICompatProvider, CodexProvider,
     default_codex_auth_path, load_codex_auth,
     OpenAIAPIError, LLMToolCall, LLMUsage, LLMResponse,
-    build_context, chat_completion, make_llm_processor,
+    build_context, chat_completion, transcribe_audio, make_llm_processor,
 
     # ─── Memory consolidation ───
     MemoryConsolidatorConfig,
@@ -289,18 +293,20 @@ export # ─── Submodules ───
     RetryConfig, AgentHooks, Agent,
     MemoryConfig, BuiltinToolsConfig, SkillsConfig,
     ClaudeCodeConfig, CodexConfig, PromptContextConfig, SubagentConfig,
-    ClawHubConfig, StreamingConfig,
+    ClawHubConfig, StreamingConfig, MultimodalConfig,
 
     # ─── Channels (Telegram) ───
     TelegramClient, TelegramAPIError,
     TelegramChannel, TelegramWebhookChannel,
-    get_updates, send_message, edit_message, send_chat_action,
+    get_updates, get_file, download_file, send_message, edit_message,
+    send_photo, send_document, send_voice, send_audio, send_chat_action,
     set_webhook, delete_webhook, run_polling,
     normalize_update, make_telegram_sender,
 
     # ─── Channels (Discord) ───
     DiscordClient, DiscordAPIError, DiscordChannel,
-    discord_send_message, discord_edit_message, discord_trigger_typing,
+    discord_send_message, discord_edit_message, discord_send_file,
+    discord_download_attachment, discord_trigger_typing,
 
     # ─── Streaming ───
     LiveTurnStream,

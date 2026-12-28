@@ -3,13 +3,13 @@ module RuntimeModule
 using Dates
 using UUIDs
 
-using ..Types: InboundMessage, OutboundMessage, message_text
+using ..Types: InboundMessage, OutboundMessage, BinaryPart, ContentPart, TextPart, message_text
 using ..MessageHub: MessageHubState, try_publish_inbound!
 using ..ChannelManager: ChannelManagerState, register_sender!, start_dispatch!, stop_dispatch!, dispatch_stats
 using ..Dedup: BoundedDedup, seen!
 using ..ChannelInterface: AbstractChannel, ChannelState, channel_name, make_sender,
     register_channel!, start_channel!, stop_channel!, send_typing, send_direct,
-    make_inbound_handler
+    hydrate_media, send_media_direct, make_inbound_handler
 using ..Echo: run_echo_loop!
 using ..Sessions: SessionStore
 using ..SessionConsumer: run_session_loop!, echo_processor, SessionCancelScope, is_cancelled, clear_cancel!
@@ -18,10 +18,11 @@ using ..GlobalMemory: GlobalMemoryStore, load_global_memory
 using ..Tools: ToolRegistry, ToolDef, register_tool!, get_tool
 using ..Skills: SkillDef, discover_skills, skills_summary, load_always_skills, register_read_skill_tool!
 using ..PromptContext: DEFAULT_BOOTSTRAP_DOCS, load_bootstrap_docs, make_prompt_builder
-using ..LLM: AbstractLLMProvider, OpenAIProvider, GeminiProvider, GeminiOpenAICompatProvider, make_llm_processor
+using ..LLM: AbstractLLMProvider, OpenAIProvider, GeminiProvider, GeminiOpenAICompatProvider,
+    transcribe_audio, make_llm_processor
 using ..AgentModule: RetryConfig, AgentHooks, Agent,
     MemoryConfig, BuiltinToolsConfig, SkillsConfig, ClaudeCodeConfig, CodexConfig,
-    PromptContextConfig, SubagentConfig, ClawHubConfig, StreamingConfig
+    PromptContextConfig, SubagentConfig, ClawHubConfig, StreamingConfig, MultimodalConfig
 using ..MemoryConsolidation: make_memory_consolidator
 using ..BuiltinTools: register_builtin_tools!, register_cron_tools!, set_cron_context!
 using ..Cron
@@ -333,11 +334,21 @@ function RuntimeState(
 
     if agent.builtin_tools.enable
         resolved_tool_registry === nothing && (resolved_tool_registry = ToolRegistry())
+        _resolve_tool_channels =
+            () -> begin
+                ctx = get(task_local_storage(), :_krill_tool_routing_context, nothing)
+                if ctx !== nothing && hasproperty(ctx, :channel)
+                    invoking = get(channel_map, ctx.channel, nothing)
+                    invoking !== nothing && return AbstractChannel[invoking]
+                end
+                return AbstractChannel[cs.channel for cs in channel_states]
+            end
+
         send_tool_message =
             (chat_id, text; disable_web_page_preview = false) -> begin
-                for cs in channel_states
+                for ch in _resolve_tool_channels()
                     try
-                        send_direct(cs.channel, chat_id, String(text);
+                        send_direct(ch, chat_id, String(text);
                             parse_mode = nothing,
                             disable_web_page_preview = Bool(disable_web_page_preview),
                         )
@@ -348,6 +359,21 @@ function RuntimeState(
                     end
                 end
                 @warn "no channel could deliver tool message" chat_id=chat_id
+                return nothing
+            end
+
+        send_tool_media =
+            (chat_id, part::BinaryPart; caption = nothing) -> begin
+                for ch in _resolve_tool_channels()
+                    try
+                        send_media_direct(ch, chat_id, part; caption = caption)
+                        return nothing
+                    catch e
+                        e isa ErrorException && contains(e.msg, "not implemented") && continue
+                        rethrow()
+                    end
+                end
+                @warn "no channel could deliver tool media" chat_id=chat_id filename=part.filename
                 return nothing
             end
 
@@ -372,6 +398,8 @@ function RuntimeState(
             web_search_max_results = agent.builtin_tools.web_search_max_results,
             restrict_to_workspace = agent.builtin_tools.restrict_to_workspace,
             send_message_fn = send_tool_message,
+            send_media_fn = send_tool_media,
+            max_media_bytes = agent.multimodal.max_media_bytes,
             enable_claude_code = agent.claude_code.enable,
             claude_code_model = agent.claude_code.model,
             claude_code_timeout_s = Float64(agent.claude_code.timeout_s),
@@ -709,18 +737,133 @@ function RuntimeState(
             retry = agent.retry,
         )
 
-        processor = if streaming_cfg.enable
-            (msg, history) -> begin
+        mm_cfg = agent.multimodal
+
+        function _prepare_inbound_multimodal(msg::InboundMessage)
+            prepared = msg
+            if mm_cfg.enable_media_download
+                ch = get(channel_map, prepared.channel, nothing)
+                if ch !== nothing
+                    prepared = hydrate_media(ch, prepared; max_bytes = mm_cfg.max_media_bytes)
+                end
+            end
+
+            if mm_cfg.enable_voice_transcription
+                has_audio = any(
+                    p ->
+                        p isa BinaryPart && p.bytes !== nothing &&
+                        startswith(lowercase(strip(p.media_type)), "audio/"),
+                    prepared.content_parts,
+                )
+                if has_audio
+                    api_key = if mm_cfg.transcription_api_key !== nothing
+                        mm_cfg.transcription_api_key
+                    elseif provider isa OpenAIProvider && !isempty(strip(provider.api_key))
+                        provider.api_key
+                    elseif provider isa GeminiProvider
+                        # Gemini natively accepts audio/* via inlineData; only run external STT if explicitly configured
+                        nothing
+                    else
+                        env_key = strip(get(ENV, "OPENAI_API_KEY", ""))
+                        isempty(env_key) ? nothing : env_key
+                    end
+                    if api_key !== nothing
+                        base_url =
+                            if mm_cfg.transcription_api_key === nothing && provider isa OpenAIProvider &&
+                               mm_cfg.transcription_base_url == "https://api.openai.com/v1"
+                                provider.base_url
+                            else
+                                mm_cfg.transcription_base_url
+                            end
+                        new_parts = ContentPart[]
+                        transcribed_any = false
+                        for part in prepared.content_parts
+                            push!(new_parts, part)
+                            if part isa BinaryPart && part.bytes !== nothing &&
+                               startswith(lowercase(strip(part.media_type)), "audio/")
+                                transcript = try
+                                    req_fn = if mm_cfg.transcription_request !== nothing
+                                        mm_cfg.transcription_request
+                                    elseif provider isa OpenAIProvider && mm_cfg.transcription_api_key === nothing
+                                        provider.request
+                                    else
+                                        nothing
+                                    end
+                                    if req_fn === nothing
+                                        transcribe_audio(
+                                            part.bytes;
+                                            api_key = api_key,
+                                            model = mm_cfg.transcription_model,
+                                            base_url = base_url,
+                                            filename = something(part.filename, "voice.ogg"),
+                                            media_type = part.media_type,
+                                            language = mm_cfg.transcription_language,
+                                        )
+                                    else
+                                        transcribe_audio(
+                                            part.bytes;
+                                            api_key = api_key,
+                                            model = mm_cfg.transcription_model,
+                                            base_url = base_url,
+                                            filename = something(part.filename, "voice.ogg"),
+                                            media_type = part.media_type,
+                                            language = mm_cfg.transcription_language,
+                                            request = req_fn,
+                                        )
+                                    end
+                                catch err
+                                    @warn "Voice note transcription failed" session_key=prepared.session_key error=sprint(
+                                        showerror,
+                                        err,
+                                    )
+                                    nothing
+                                end
+                                if transcript !== nothing && !isempty(strip(transcript))
+                                    push!(new_parts, TextPart("[Voice transcript]: $(strip(transcript))"))
+                                    transcribed_any = true
+                                end
+                            end
+                        end
+                        if transcribed_any
+                            prepared = InboundMessage(
+                                prepared.version,
+                                prepared.message_id,
+                                prepared.idempotency_key,
+                                prepared.correlation_id,
+                                prepared.channel,
+                                prepared.session_key,
+                                prepared.user_id,
+                                prepared.chat_id,
+                                prepared.timestamp,
+                                new_parts,
+                                prepared.metadata,
+                                prepared.raw,
+                            )
+                        end
+                    end
+                end
+            end
+
+            return prepared
+        end
+
+        processor = (msg, history) -> begin
+            prepared = _prepare_inbound_multimodal(msg)
+            if prepared !== msg
+                empty!(msg.content_parts)
+                append!(msg.content_parts, prepared.content_parts)
+            end
+            if streaming_cfg.enable
                 try
-                    return raw_processor(msg, history)
+                    return raw_processor(prepared, history)
                 finally
                     lock(active_streams_lock) do
                         delete!(active_streams, msg.message_id)
                     end
                 end
+            else
+                return raw_processor(prepared, history)
             end
-        else
-            raw_processor
         end
 
         if memory_store_for_processor !== nothing && agent.memory.enable_consolidation

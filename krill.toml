@@ -55,6 +55,15 @@ stream                        = true
 stream_edit_interval_s        = 0.7
 stream_show_tool_progress     = true
 
+[multimodal]
+enable_media_download         = true
+max_media_bytes               = 20971520    # 20 MB per inbound/outbound attachment
+enable_voice_transcription    = true
+transcription_model           = "gpt-4o-mini-transcribe"
+# transcription_api_key       = "$OPENAI_API_KEY"
+# transcription_base_url      = "https://api.openai.com/v1"
+# transcription_language      = "en"
+
 # ---------------------------------------------------------------------------
 # Profile — agent identity and tool toggles
 # ---------------------------------------------------------------------------

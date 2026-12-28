@@ -2,7 +2,7 @@ module ChannelInterface
 
 using Dates
 using UUIDs
-using ..Types: InboundMessage, OutboundMessage, message_text
+using ..Types: InboundMessage, OutboundMessage, BinaryPart, message_text
 using ..MessageHub: MessageHubState, try_publish_inbound!
 using ..ChannelManager: ChannelManagerState, register_sender!
 using ..Dedup: BoundedDedup, seen!
@@ -18,6 +18,8 @@ export AbstractChannel,
     edit_direct,
     supports_editing,
     extract_message_id,
+    hydrate_media,
+    send_media_direct,
     ChannelState,
     is_allowed
 
@@ -39,6 +41,8 @@ Optional:
 - `edit_direct(ch, chat_id, message_id, text; kwargs...) -> Any` — edits an existing message in place (for live streaming / tool progress)
 - `supports_editing(ch) -> Bool` — whether the channel supports in-place message editing (default: `false`)
 - `extract_message_id(ch, send_result) -> Union{Nothing,String}` — extracts the platform message ID from a `send_direct` response
+- `hydrate_media(ch, msg; max_bytes) -> InboundMessage` — downloads inbound `BinaryPart` attachments into raw bytes (default: returns `msg` unchanged)
+- `send_media_direct(ch, chat_id, part::BinaryPart; caption=nothing) -> Any` — uploads a `BinaryPart` attachment directly to a chat
 """
 abstract type AbstractChannel end
 
@@ -130,6 +134,29 @@ Extract the platform message ID string from the return value of [`send_direct`](
 or `nothing` if unavailable.
 """
 extract_message_id(::AbstractChannel, send_result) = nothing
+
+"""
+    hydrate_media(ch::AbstractChannel, msg::InboundMessage; max_bytes=20_971_520) -> InboundMessage
+
+Download any unhydrated [`BinaryPart`](@ref) attachments on `msg` into in-memory bytes
+(respecting `max_bytes`). Default implementation returns `msg` unchanged.
+"""
+hydrate_media(::AbstractChannel, msg::InboundMessage; max_bytes::Int = 20 * 1024 * 1024) = msg
+
+"""
+    send_media_direct(ch::AbstractChannel, chat_id, part::BinaryPart; caption=nothing) -> Any
+
+Upload and send a [`BinaryPart`](@ref) (image, audio, document, etc.) directly to `chat_id`.
+Default throws an error.
+"""
+function send_media_direct(
+    ::AbstractChannel,
+    chat_id,
+    part::BinaryPart;
+    caption::Union{Nothing,AbstractString} = nothing,
+)
+    error("send_media_direct not implemented for this channel")
+end
 
 """
     ChannelState

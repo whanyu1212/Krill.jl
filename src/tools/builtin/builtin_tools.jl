@@ -5,6 +5,7 @@ using JSON3
 using Dates
 using Sockets
 
+using ..Types: BinaryPart
 using ..Tools: ToolDef, ToolRegistry, register_tool!
 using ..Cron: CronService, CronJob, add_job!, remove_job!, list_jobs, get_job, parse_schedule,
     AtSchedule, IntervalSchedule, CronSchedule

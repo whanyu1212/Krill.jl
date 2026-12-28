@@ -9,7 +9,7 @@ using ..MCP: MCPServer, _normalize_transport
 using ..AgentModule: Agent, AgentHooks,
     MemoryConfig, BuiltinToolsConfig, SkillsConfig,
     ClaudeCodeConfig, CodexConfig, PromptContextConfig, SubagentConfig,
-    ClawHubConfig, StreamingConfig
+    ClawHubConfig, StreamingConfig, MultimodalConfig
 using ..Channels.Telegram: TelegramChannel
 using ..Channels.Discord: DiscordChannel
 using ..RuntimeModule: RuntimeState, start!, shutdown!
@@ -295,6 +295,21 @@ function start_agent!(config::KrillConfig;
             edit_interval_s = Float64(get_cfg(config.raw, "llm", "stream_edit_interval_s"; default = 0.7)),
             show_tool_progress = Bool(get_cfg(config.raw, "llm", "stream_show_tool_progress"; default = true)),
         ),
+        multimodal = let mm_cfg = get(config.raw, "multimodal", Dict())
+            MultimodalConfig(
+                enable_media_download = Bool(get(mm_cfg, "enable_media_download", true)),
+                max_media_bytes = Int(get(mm_cfg, "max_media_bytes", 20 * 1024 * 1024)),
+                enable_voice_transcription = Bool(get(mm_cfg, "enable_voice_transcription", true)),
+                transcription_model = String(get(mm_cfg, "transcription_model", "gpt-4o-mini-transcribe")),
+                transcription_api_key = let k = get(mm_cfg, "transcription_api_key", "")
+                    isempty(strip(String(k))) ? nothing : strip(String(k))
+                end,
+                transcription_base_url = String(get(mm_cfg, "transcription_base_url", "https://api.openai.com/v1")),
+                transcription_language = let lang = get(mm_cfg, "transcription_language", "")
+                    isempty(strip(String(lang))) ? nothing : strip(String(lang))
+                end,
+            )
+        end,
         # Flat flags
         enable_history_summarization = get(tc, "history_summarization", false),
         enable_cron = get(tc, "cron", true),

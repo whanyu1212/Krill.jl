@@ -23,6 +23,47 @@ Call OpenAI's `POST /v1/responses` endpoint.
 
 Reference: https://platform.openai.com/docs/api-reference/responses
 """
+function _sanitize_responses_input_for_openai(input)
+    input isa AbstractVector || return input
+    changed = false
+    out = Any[]
+    for item in input
+        if item isa AbstractDict && haskey(item, "content") && item["content"] isa AbstractVector
+            new_content = Any[]
+            item_changed = false
+            for part in item["content"]
+                if part isa AbstractDict &&
+                   String(get(part, "type", "")) == "input_file" &&
+                   startswith(lowercase(strip(String(get(part, "mime_type", "")))), "audio/")
+                    fname = String(get(part, "filename", "voice.ogg"))
+                    mime = String(get(part, "mime_type", "audio/ogg"))
+                    push!(
+                        new_content,
+                        Dict{String,Any}(
+                            "type" => "input_text",
+                            "text" => "[Audio attachment: $(fname) ($(mime))]",
+                        ),
+                    )
+                    item_changed = true
+                    changed = true
+                else
+                    push!(new_content, part)
+                end
+            end
+            if item_changed
+                copied = Dict{String,Any}(String(k) => v for (k, v) in pairs(item))
+                copied["content"] = new_content
+                push!(out, copied)
+            else
+                push!(out, item)
+            end
+        else
+            push!(out, item)
+        end
+    end
+    return changed ? out : input
+end
+
 function chat_completion(
     provider::OpenAIProvider,
     input;
@@ -44,7 +85,7 @@ function chat_completion(
 )
     payload = Dict{String,Any}(
         "model" => isnothing(model) ? provider.model : String(model),
-        "input" => input,
+        "input" => _sanitize_responses_input_for_openai(input),
     )
 
     _maybe_add!(payload, "instructions", instructions === nothing ? nothing : String(instructions))
@@ -272,7 +313,7 @@ function chat_completion(
             "content" => Any[Dict{String,Any}("type" => "input_text", "text" => String(input))],
         )]
     else
-        Any[input...]
+        _sanitize_responses_input_for_openai(Any[input...])
     end
 
     effective_instructions = if instructions === nothing || isempty(strip(String(instructions)))
