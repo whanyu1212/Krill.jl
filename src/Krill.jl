@@ -123,6 +123,8 @@ using .ClawHub: ClawHubClient, SkillStore, SkillManifestEntry,
 
 using .LLM: AbstractLLMProvider,
     OpenAIProvider, GeminiProvider, GeminiOpenAICompatProvider,
+    OpenAICompatProvider, CodexProvider,
+    default_codex_auth_path, load_codex_auth,
     OpenAIAPIError, LLMToolCall, LLMUsage, LLMResponse,
     build_context, chat_completion, make_llm_processor
 
@@ -247,6 +249,8 @@ export # ─── Submodules ───
     # ─── LLM ───
     AbstractLLMProvider,
     OpenAIProvider, GeminiProvider, GeminiOpenAICompatProvider,
+    OpenAICompatProvider, CodexProvider,
+    default_codex_auth_path, load_codex_auth,
     OpenAIAPIError, LLMToolCall, LLMUsage, LLMResponse,
     build_context, chat_completion, make_llm_processor,
 

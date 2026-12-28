@@ -146,7 +146,7 @@ function chat_completion(
 end
 
 function chat_completion(
-    provider::GeminiOpenAICompatProvider,
+    provider::_ChatCompletionsProvider,
     input;
     model::Union{Nothing,AbstractString} = nothing,
     instructions::Union{Nothing,AbstractString} = nothing,
@@ -163,8 +163,8 @@ function chat_completion(
     previous_response_id::Union{Nothing,AbstractString} = nothing,
     retry_config = nothing,
 )
-    include === nothing || @debug "Gemini OpenAI compatibility ignores `include` field for chat/completions"
-    previous_response_id === nothing || @debug "Gemini OpenAI compatibility ignores `previous_response_id` field"
+    include === nothing || @debug "OpenAI-compatible chat/completions ignores `include` field"
+    previous_response_id === nothing || @debug "OpenAI-compatible chat/completions ignores `previous_response_id` field"
 
     messages = if input isa AbstractString
         _responses_messages_to_chat_messages(
@@ -183,8 +183,9 @@ function chat_completion(
         "messages" => messages,
     )
 
-    _maybe_add!(payload, "tools", tools)
-    _maybe_add!(payload, "tool_choice", tool_choice)
+    chat_tools = _tools_responses_to_chat(tools)
+    _maybe_add!(payload, "tools", chat_tools)
+    chat_tools !== nothing && _maybe_add!(payload, "tool_choice", _tool_choice_responses_to_chat(tool_choice))
     _maybe_add!(payload, "max_tokens", max_output_tokens === nothing ? nothing : Int(max_output_tokens))
     _maybe_add!(payload, "temperature", temperature === nothing ? nothing : Float64(temperature))
     _maybe_add!(payload, "top_p", top_p === nothing ? nothing : Float64(top_p))
@@ -193,11 +194,79 @@ function chat_completion(
 
     effort = _reasoning_effort_from(reasoning)
     _maybe_add!(payload, "reasoning_effort", effort)
-    _maybe_add!(payload, "extra_body", provider.extra_body)
+    if provider.extra_body !== nothing
+        if provider isa OpenAICompatProvider
+            for (k, v) in provider.extra_body
+                payload[String(k)] = v
+            end
+        else
+            payload["extra_body"] = provider.extra_body
+        end
+    end
     if stream
         payload["stream"] = true
     end
 
     body = _post_chat_completions(provider, payload; retry_config = retry_config)
     return _parse_and_build_response(provider, body, "POST /chat/completions")
+end
+
+function chat_completion(
+    provider::CodexProvider,
+    input;
+    model::Union{Nothing,AbstractString} = nothing,
+    instructions::Union{Nothing,AbstractString} = nothing,
+    reasoning = nothing,
+    tools = nothing,
+    tool_choice = nothing,
+    include = nothing,
+    max_output_tokens::Union{Nothing,Integer} = nothing,
+    temperature::Union{Nothing,Real} = nothing,
+    top_p::Union{Nothing,Real} = nothing,
+    stream::Bool = true,
+    parallel_tool_calls::Union{Nothing,Bool} = nothing,
+    metadata::Union{Nothing,Dict{String,Any}} = nothing,
+    previous_response_id::Union{Nothing,AbstractString} = nothing,
+    retry_config = nothing,
+)
+    include === nothing || @debug "Codex subscription backend ignores `include` field"
+    previous_response_id === nothing ||
+        @debug "Codex subscription backend is stateless (store=false); ignoring `previous_response_id`"
+    max_output_tokens === nothing || @debug "Codex subscription backend ignores `max_output_tokens`"
+    temperature === nothing || @debug "Codex subscription backend ignores `temperature`"
+    top_p === nothing || @debug "Codex subscription backend ignores `top_p`"
+    metadata === nothing || @debug "Codex subscription backend ignores `metadata`"
+
+    # ChatGPT Codex backend requires input as an array of items, non-empty instructions,
+    # store=false, and stream=true unconditionally.
+    input_items = if input isa AbstractString
+        Any[Dict{String,Any}(
+            "role" => "user",
+            "content" => Any[Dict{String,Any}("type" => "input_text", "text" => String(input))],
+        )]
+    else
+        Any[input...]
+    end
+
+    effective_instructions = if instructions === nothing || isempty(strip(String(instructions)))
+        DEFAULT_CODEX_INSTRUCTIONS
+    else
+        String(instructions)
+    end
+
+    payload = Dict{String,Any}(
+        "model" => isnothing(model) ? provider.model : String(model),
+        "instructions" => effective_instructions,
+        "input" => input_items,
+        "store" => false,
+        "stream" => true,
+    )
+
+    _maybe_add!(payload, "reasoning", reasoning)
+    _maybe_add!(payload, "tools", _tools_with_openai_defaults(tools))
+    _maybe_add!(payload, "tool_choice", tool_choice)
+    _maybe_add!(payload, "parallel_tool_calls", parallel_tool_calls)
+
+    body = _post_codex_responses(provider, payload; retry_config = retry_config)
+    return _parse_codex_sse_response(body, "POST /responses")
 end

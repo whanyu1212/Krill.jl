@@ -540,7 +540,7 @@ function RuntimeState(
     after_process = nothing
     cancel_scope = SessionCancelScope()
 
-    if !(provider isa OpenAIProvider || provider isa GeminiProvider || provider isa GeminiOpenAICompatProvider)
+    if !(provider isa AbstractLLMProvider)
         mcp_connections === nothing || (
             try
                 close!(mcp_connections)
