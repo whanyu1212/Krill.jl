@@ -80,9 +80,10 @@ if !KRILL_FAST_TESTS
             )
 
             workspace = mktempdir()
-            runtime = RuntimeState(TelegramChannel(client; poll_timeout = 0, poll_interval = 0.01);
+            runtime = RuntimeState(TelegramChannel(client; poll_timeout = 0, poll_interval = 0.01, allow_from = ["*"]);
                 hub = MessageHubState(inbound_capacity = 8, outbound_capacity = 8),
                 workspace = workspace,
+                data_dir = workspace,
                 llm_provider = provider,
                 llm_reasoning = Dict("effort" => "low", "summary" => "auto"),
                 llm_tools = Any[Dict("type" => "web_search")],
@@ -219,7 +220,7 @@ if !KRILL_FAST_TESTS
                 execute = args -> "Note: $(get(args, "query", ""))",
             )
 
-            runtime = RuntimeState(TelegramChannel(client; poll_timeout = 0, poll_interval = 0.01);
+            runtime = RuntimeState(TelegramChannel(client; poll_timeout = 0, poll_interval = 0.01, allow_from = ["*"]);
                 hub = MessageHubState(inbound_capacity = 8, outbound_capacity = 8),
                 workspace = mktempdir(),
                 llm_provider = provider,

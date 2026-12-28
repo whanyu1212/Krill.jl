@@ -191,4 +191,44 @@ end
         @test ctx.instructions == "System."
         @test length(ctx.messages) == 3
     end
+
+    @testset "Issue #33: budgets prompt instruction context alongside messages" begin
+        big_bootstrap = repeat("Bootstrap documentation content. ", 400)  # ~3300 tokens
+        big_memory = repeat("Remembered user fact with UTF-8 café naïve. ", 200)
+        history = [
+            make_turn(text = repeat("old turn ", 30)),
+            make_turn(role = :assistant, text = "short reply"),
+        ]
+        msg = make_msg(text = "hello now")
+
+        budget = 200
+        ctx = @test_logs (:warn, r"instructions exceed context token budget"i) match_mode=:any begin
+            build_context(big_bootstrap, history, msg;
+                max_context_tokens = budget,
+                memory_text = big_memory,
+            )
+        end
+
+        @test ctx.instructions !== nothing
+        @test contains(ctx.instructions, "[truncated]")
+        instr_tokens = Krill.LLM._estimate_tokens(ctx.instructions)
+        msg_tokens = sum(Krill.LLM._estimate_content_tokens(m["content"]) for m in ctx.messages)
+        @test instr_tokens + msg_tokens <= budget
+        # Current message is always preserved
+        @test length(ctx.messages) >= 1
+        @test ctx.messages[end]["content"][1]["text"] == "hello now"
+    end
+
+    @testset "Issue #33: instruction tokens reduce remaining history budget" begin
+        # Instructions take ~100 tokens; budget is 130 tokens; each history turn is ~50 tokens
+        medium_instructions = repeat("abcd", 100)  # 400 bytes = 100 tokens
+        history = [
+            make_turn(text = repeat("xxxx", 50)),  # 50 tokens — should be dropped
+            make_turn(role = :assistant, text = "ok"),  # 1 token — fits
+        ]
+        msg = make_msg(text = "hi")  # 1 token
+        ctx = build_context(medium_instructions, history, msg; max_context_tokens = 130)
+        @test ctx.instructions == medium_instructions
+        @test length(ctx.messages) == 2  # only "ok" + "hi", not the 50-token turn
+    end
 end

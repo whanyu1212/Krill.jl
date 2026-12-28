@@ -452,12 +452,21 @@ function RuntimeState(
         cron_tool_defs = register_cron_tools!(resolved_tool_registry, cron_service; replace = false)
     end
 
+    if !isempty(agent.mcp_servers)
+        resolved_tool_registry === nothing && (resolved_tool_registry = ToolRegistry())
+        mcp_connections =
+            connect_mcp_servers!(resolved_tool_registry, agent.mcp_servers; connect_fn = agent.mcp_connect_fn)
+        mcp_tool_defs = _mcp_registered_tool_defs(resolved_tool_registry, mcp_connections)
+        if !isempty(mcp_connections.failed_servers)
+            @warn "MCP server connect failures" failures=mcp_connections.failed_servers
+        end
+    end
+
     if agent.subagents.enable
         resolved_tool_registry === nothing && (resolved_tool_registry = ToolRegistry())
 
-        # Capture references needed by the closure. Skills, MCP tools, and
-        # builtin_skill_defs are populated by earlier blocks and may still be
-        # empty vectors — that's fine; the closure reads them at spawn time.
+        # Capture references needed by the closure (skills and MCP tools are
+        # already populated above).
         _sub_discovered_skills = discovered_skills
         _sub_builtin_skill_defs = builtin_skill_defs
         _sub_mcp_tool_defs = mcp_tool_defs
@@ -524,16 +533,6 @@ function RuntimeState(
             max_iterations = agent.subagents.max_iterations,
         )
         spawn_tool_defs = register_spawn_tools!(resolved_tool_registry, subagent_manager; replace = false)
-    end
-
-    if !isempty(agent.mcp_servers)
-        resolved_tool_registry === nothing && (resolved_tool_registry = ToolRegistry())
-        mcp_connections =
-            connect_mcp_servers!(resolved_tool_registry, agent.mcp_servers; connect_fn = agent.mcp_connect_fn)
-        mcp_tool_defs = _mcp_registered_tool_defs(resolved_tool_registry, mcp_connections)
-        if !isempty(mcp_connections.failed_servers)
-            @warn "MCP server connect failures" failures=mcp_connections.failed_servers
-        end
     end
 
     processor = echo_processor

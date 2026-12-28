@@ -1,15 +1,28 @@
-# Tool context for cron: auto-injected session routing info
-const _CRON_CONTEXT = Ref{@NamedTuple{channel::Symbol,session_key::String,chat_id::String}}(
-    (channel = :system, session_key = "", chat_id = "")
-)
+# Task-local routing context for cron_add (concurrency-safe across overlapping sessions)
+const _DEFAULT_TOOL_ROUTING_CONTEXT = (channel = :system, session_key = "", chat_id = "")
+const _CRON_CONTEXT_TLS_KEY = :_krill_cron_context
+
+function _get_cron_context()
+    tls = task_local_storage()
+    if haskey(tls, _CRON_CONTEXT_TLS_KEY)
+        return tls[_CRON_CONTEXT_TLS_KEY]
+    end
+    if haskey(tls, :_krill_tool_routing_context)
+        return tls[:_krill_tool_routing_context]
+    end
+    return _DEFAULT_TOOL_ROUTING_CONTEXT
+end
 
 """
     set_cron_context!(channel, session_key, chat_id)
 
-Set the global cron routing context (channel, session key, chat ID) for tool invocations.
+Set the task-local cron routing context (channel, session key, chat ID) for tool invocations
+on the current task. Safe for concurrent sessions running in separate tasks.
 """
 function set_cron_context!(channel::Symbol, session_key::AbstractString, chat_id::AbstractString)
-    _CRON_CONTEXT[] = (channel = channel, session_key = String(session_key), chat_id = String(chat_id))
+    ctx = (channel = channel, session_key = String(session_key), chat_id = String(chat_id))
+    task_local_storage(_CRON_CONTEXT_TLS_KEY, ctx)
+    return ctx
 end
 
 const _DEFAULT_READ_LIMIT = 2_000

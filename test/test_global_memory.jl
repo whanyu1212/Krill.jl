@@ -93,12 +93,6 @@
                 )
                 publish_inbound!(hub, msg)
 
-                # Shut down after processing
-                Threads.@spawn begin
-                    sleep(0.3)
-                    running[] = false
-                end
-
                 outbound = String[]
                 consumer_task = Threads.@spawn begin
                     run_session_loop!(hub, running;
@@ -112,7 +106,7 @@
                 deadline = time() + 5.0
                 while time() < deadline
                     om = try_take_outbound!(hub)
-                    om !== nothing && push!(outbound, om.text)
+                    om !== nothing && push!(outbound, message_text(om))
                     length(outbound) >= 1 && break
                     sleep(0.05)
                 end

@@ -290,6 +290,20 @@ function run_session_loop!(
     while true
         msg = try_take_inbound!(hub)
         msg === nothing && break
+        command = _is_command_message(message_text(msg))
+        if command !== nothing
+            _handle_slash_command!(
+                hub,
+                store,
+                msg,
+                command,
+                session_tasks;
+                cancel_scope = resolved_cancel_scope,
+                global_memory_store = global_memory_store,
+                global_memory_provider = global_memory_provider,
+            )
+            continue
+        end
         _process_message!(hub, store, processor, msg, before_process, after_process)
     end
 end

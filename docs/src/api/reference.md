@@ -192,7 +192,10 @@ Krill.subagent_count
 Krill.register_spawn_tools!
 ```
 
-## Durable Queue
+## Durable Queue (Experimental Standalone API)
+
+> `DurableQueueState` is an experimental standalone WAL primitive and is not wired into
+> `RuntimeState` message processing by default (runtime queues are currently in-memory).
 
 ```@docs
 Krill.DurableQueueState

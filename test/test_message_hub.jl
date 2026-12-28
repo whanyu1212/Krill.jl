@@ -56,6 +56,85 @@
         @test_throws ArgumentError MessageHubState(inbound_capacity = 0)
         @test_throws ArgumentError MessageHubState(outbound_capacity = 0)
     end
+
+    @testset "Issue #32: concurrent try_publish and BoundedDedup safety" begin
+        # 1. Concurrent producers on small-capacity hub never block or lose accepted messages
+        hub = MessageHubState(inbound_capacity = 4, outbound_capacity = 4)
+        n_producers = 8
+        msgs_per_producer = 50
+        accepted = Threads.Atomic{Int}(0)
+        received = Threads.Atomic{Int}(0)
+        done = Threads.Atomic{Bool}(false)
+
+        consumer = Threads.@spawn begin
+            while !done[] || isready(hub.inbound)
+                m = try_take_inbound!(hub)
+                if m !== nothing
+                    Threads.atomic_add!(received, 1)
+                else
+                    yield()
+                end
+            end
+        end
+
+        producers = [
+            Threads.@spawn begin
+                for j in 1:msgs_per_producer
+                    m = InboundMessage(
+                        channel = :telegram,
+                        session_key = "s:$(p)",
+                        user_id = "u$(p)",
+                        chat_id = "$(p)",
+                        text = "msg $(j)",
+                    )
+                    if try_publish_inbound!(hub, m)
+                        Threads.atomic_add!(accepted, 1)
+                    end
+                end
+            end for p in 1:n_producers
+        ]
+        foreach(wait, producers)
+        done[] = true
+        wait(consumer)
+
+        @test accepted[] > 0
+        @test received[] == accepted[]
+
+        # Also verify try_publish returns false when completely full (non-blocking)
+        full_hub = MessageHubState(inbound_capacity = 2)
+        full_ok = Threads.Atomic{Int}(0)
+        full_tasks = [
+            Threads.@spawn begin
+                m = InboundMessage(
+                    channel = :telegram,
+                    session_key = "full",
+                    user_id = "u",
+                    chat_id = "c",
+                    text = "t$(i)",
+                )
+                try_publish_inbound!(full_hub, m) && Threads.atomic_add!(full_ok, 1)
+            end for i in 1:20
+        ]
+        foreach(wait, full_tasks)
+        @test full_ok[] == 2
+
+        # 2. Concurrent BoundedDedup: every unique ID returns true exactly once
+        dedup = BoundedDedup(500)
+        unique_ids = 1:200
+        seen_counts = [Threads.Atomic{Int}(0) for _ in unique_ids]
+        dedup_tasks = [
+            Threads.@spawn begin
+                for id in unique_ids
+                    if seen!(dedup, id)
+                        Threads.atomic_add!(seen_counts[id], 1)
+                    end
+                end
+            end for _ in 1:8
+        ]
+        foreach(wait, dedup_tasks)
+        @test all(c -> c[] == 1, seen_counts)
+        @test all(id -> has_seen(dedup, id), unique_ids)
+    end
 end
 
 @testset "Krill.jl ChannelManager" begin

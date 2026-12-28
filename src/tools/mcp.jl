@@ -108,7 +108,10 @@ abstract type AbstractMCPClient end
 """
     MCPStdioClient <: AbstractMCPClient
 
-MCP client that communicates with a server over stdin/stdout JSON-RPC.
+MCP client that communicates with a server over stdin/stdout JSON-RPC using a
+single long-lived stdout reader loop that demultiplexes responses by JSON-RPC
+request ID (matching the official MCP SDK's `stdio_client` + `JSONRPCDispatcher`
+architecture).
 """
 mutable struct MCPStdioClient <: AbstractMCPClient
     server::MCPServer
@@ -118,12 +121,33 @@ mutable struct MCPStdioClient <: AbstractMCPClient
     request_id::Int
     tools_cache::Union{Nothing,Vector{Dict{String,Any}}}
     lock::ReentrantLock
+    reader_task::Union{Nothing,Task}
+    pending::Dict{Any,Channel{Any}}
+    pending_lock::ReentrantLock
+    closed::Bool
+end
+
+function MCPStdioClient(server::MCPServer)
+    return MCPStdioClient(
+        server,
+        nothing,
+        nothing,
+        nothing,
+        0,
+        nothing,
+        ReentrantLock(),
+        nothing,
+        Dict{Any,Channel{Any}}(),
+        ReentrantLock(),
+        false,
+    )
 end
 
 """
     MCPHTTPClient <: AbstractMCPClient
 
-MCP client that communicates with a server over HTTP (SSE or streamable HTTP).
+MCP client that communicates with a server over HTTP (SSE or streamable HTTP),
+tracking `MCP-Session-Id` and negotiated `MCP-Protocol-Version` headers across requests.
 """
 mutable struct MCPHTTPClient <: AbstractMCPClient
     server::MCPServer
@@ -131,6 +155,26 @@ mutable struct MCPHTTPClient <: AbstractMCPClient
     request_id::Int
     tools_cache::Union{Nothing,Vector{Dict{String,Any}}}
     lock::ReentrantLock
+    session_id::Union{Nothing,String}
+    protocol_version::Union{Nothing,String}
+    http_request::Function
+end
+
+function MCPHTTPClient(
+    server::MCPServer,
+    transport::Symbol;
+    http_request::Function = HTTP.request,
+)
+    return MCPHTTPClient(
+        server,
+        transport,
+        0,
+        nothing,
+        ReentrantLock(),
+        nothing,
+        nothing,
+        http_request,
+    )
 end
 
 """
@@ -220,9 +264,155 @@ function _parse_rpc_json(raw::AbstractString)
     return Dict{String,Any}(String(k) => v for (k, v) in pairs(plain))
 end
 
+# Coerce JSON-RPC request IDs consistently (e.g., Int64 / String "7" -> 7),
+# matching `coerce_request_id` in the official MCP Python SDK.
+function _coerce_request_id(id)
+    if id isa Integer && !(id isa Bool)
+        return Int(id)
+    elseif id isa AbstractString
+        parsed = tryparse(Int, String(id))
+        return parsed === nothing ? String(id) : parsed
+    end
+    return id
+end
+
+function _format_rpc_error(err_raw)
+    err = _to_plain(err_raw)
+    if err isa AbstractDict
+        code = get(err, "code", "?")
+        msg = get(err, "message", "unknown")
+        return "MCP error $(code): $(msg)"
+    end
+    return "MCP error: $(err)"
+end
+
 function _stdio_process_alive(client::MCPStdioClient)
     client.proc === nothing && return false
     return process_running(client.proc)
+end
+
+function _stdio_reader_alive(client::MCPStdioClient)
+    t = client.reader_task
+    return t !== nothing && !istaskdone(t)
+end
+
+function _fan_out_closed!(client::MCPStdioClient, reason::String = "MCP stdio connection closed")
+    lock(client.pending_lock) do
+        for (_, ch) in client.pending
+            try
+                isopen(ch) && !isready(ch) && put!(ch, (:closed, reason))
+            catch _
+            end
+        end
+        empty!(client.pending)
+    end
+    return nothing
+end
+
+function _write_stdio_json!(client::MCPStdioClient, payload::Dict{String,Any})
+    stdin_io = client.proc_stdin
+    stdin_io === nothing && throw(ArgumentError("MCP stdio client is not connected"))
+    write(stdin_io, JSON3.write(payload) * "\n")
+    flush(stdin_io)
+    return nothing
+end
+
+function _handle_stdio_server_request!(client::MCPStdioClient, msg::Dict{String,Any})
+    req_id = msg["id"]
+    method = String(get(msg, "method", ""))
+    reply = if method == "ping"
+        Dict{String,Any}(
+            "jsonrpc" => "2.0",
+            "id" => req_id,
+            "result" => Dict{String,Any}(),
+        )
+    else
+        Dict{String,Any}(
+            "jsonrpc" => "2.0",
+            "id" => req_id,
+            "error" => Dict{String,Any}(
+                "code" => -32601,
+                "message" => "Method not found: $(method)",
+            ),
+        )
+    end
+    try
+        _write_stdio_json!(client, reply)
+    catch e
+        @debug "Failed to reply to MCP server request" server=client.server.name method=method exception=e
+    end
+    return nothing
+end
+
+function _start_stdio_reader!(client::MCPStdioClient, stdout_io::IO)
+    client.reader_task = @async begin
+        try
+            while !client.closed
+                raw = try
+                    eof(stdout_io) && break
+                    readline(stdout_io)
+                catch _
+                    break
+                end
+                isempty(raw) && eof(stdout_io) && break
+                stripped = strip(raw)
+                isempty(stripped) && continue
+
+                msg = try
+                    _parse_rpc_json(stripped)
+                catch e
+                    @debug "Skipping non-JSON MCP stdout line" server=client.server.name exception=e
+                    continue
+                end
+
+                # Server-initiated notification (no "id" field or null id)
+                if !haskey(msg, "id") || msg["id"] === nothing
+                    continue
+                end
+
+                # Server-initiated request (has "method" and "id", no "result"/"error")
+                if haskey(msg, "method") && !haskey(msg, "result") && !haskey(msg, "error")
+                    _handle_stdio_server_request!(client, msg)
+                    continue
+                end
+
+                # JSON-RPC response/error: route by request id; drop late/unknown ids
+                key = _coerce_request_id(msg["id"])
+                ch = lock(client.pending_lock) do
+                    pop!(client.pending, key, nothing)
+                end
+                if ch === nothing
+                    @debug "Dropping late/unknown MCP stdio response" server=client.server.name id=msg["id"]
+                    continue
+                end
+                try
+                    isopen(ch) && put!(ch, (:response, msg))
+                catch _
+                end
+            end
+        finally
+            _fan_out_closed!(client)
+        end
+    end
+    return client.reader_task
+end
+
+function _send_cancelled_notification!(client::MCPStdioClient, request_id, reason::String)
+    client.proc_stdin === nothing && return nothing
+    notif = Dict{String,Any}(
+        "jsonrpc" => "2.0",
+        "method" => "notifications/cancelled",
+        "params" => Dict{String,Any}(
+            "requestId" => request_id,
+            "reason" => reason,
+        ),
+    )
+    try
+        _write_stdio_json!(client, notif)
+    catch e
+        @debug "Best-effort MCP notifications/cancelled failed" server=client.server.name request_id=request_id exception=e
+    end
+    return nothing
 end
 
 function _stdio_reconnect!(client::MCPStdioClient)
@@ -238,8 +428,8 @@ function _rpc(
     params = nothing;
     timeout_s::Real = client.server.request_timeout_s,
 )
-    # Auto-reconnect if process has died (but not for the initial `initialize` call)
-    if method != "initialize" && !_stdio_process_alive(client)
+    # Auto-reconnect if process or reader loop has died (but not for the initial `initialize` call)
+    if method != "initialize" && (!_stdio_process_alive(client) || !_stdio_reader_alive(client))
         _stdio_reconnect!(client)
     end
 
@@ -254,67 +444,65 @@ function _rpc(
     )
     params === nothing || (req["params"] = params)
 
+    key = _coerce_request_id(request_id)
+    resp_ch = Channel{Any}(1)
+    lock(client.pending_lock) do
+        client.pending[key] = resp_ch
+    end
+
     try
-        write(client.proc_stdin, JSON3.write(req) * "\n")
-        flush(client.proc_stdin)
-    catch e
-        # Write failed — process may have died. Try reconnect once.
-        if method != "initialize"
-            _stdio_reconnect!(client)
-            request_id = _next_id!(client)
-            req["id"] = request_id
-            write(client.proc_stdin, JSON3.write(req) * "\n")
-            flush(client.proc_stdin)
-        else
-            rethrow()
-        end
-    end
-
-    result_ref = Ref{Union{Nothing,Dict{String,Any}}}(nothing)
-    error_ref = Ref{Union{Nothing,String}}(nothing)
-
-    read_task = @async begin
-        while true
-            raw = try
-                readline(client.proc_stdout)
-            catch _
-                ""
-            end
-            isempty(raw) && break
-
-            resp = try
-                _parse_rpc_json(raw)
-            catch _
-                continue
-            end
-
-            # Skip server-initiated notifications (no "id" field)
-            haskey(resp, "id") || continue
-            resp["id"] == request_id || continue
-            if haskey(resp, "error")
-                err = _to_plain(resp["error"])
-                if err isa AbstractDict
-                    code = get(err, "code", "?")
-                    msg = get(err, "message", "unknown")
-                    error_ref[] = "MCP error $(code): $(msg)"
-                else
-                    error_ref[] = "MCP error: $(err)"
+        try
+            _write_stdio_json!(client, req)
+        catch e
+            # Write failed — process may have died. Try reconnect once.
+            if method != "initialize"
+                lock(client.pending_lock) do
+                    pop!(client.pending, key, nothing)
                 end
+                _stdio_reconnect!(client)
+                request_id = _next_id!(client)
+                req["id"] = request_id
+                key = _coerce_request_id(request_id)
+                lock(client.pending_lock) do
+                    client.pending[key] = resp_ch
+                end
+                _write_stdio_json!(client, req)
             else
-                result_ref[] = resp
+                rethrow()
             end
-            break
+        end
+
+        poll_s = min(0.01, max(0.001, Float64(timeout_s) / 10))
+        wait_status = timedwait(() -> isready(resp_ch), Float64(timeout_s); pollint = poll_s)
+        if wait_status == :timed_out
+            # Remove waiter first so any late response is dropped cleanly by the reader loop
+            lock(client.pending_lock) do
+                pop!(client.pending, key, nothing)
+            end
+            # Spec-recommended courtesy cancel so the server stops work
+            _send_cancelled_notification!(client, request_id, "timed out after $(timeout_s)s")
+            throw(ErrorException("MCP timeout ($(timeout_s)s) waiting for response to $(method)"))
+        end
+
+        tag, payload = take!(resp_ch)
+        if tag === :closed
+            throw(ErrorException("MCP: $(payload) while waiting for $(method)"))
+        end
+
+        resp = payload::Dict{String,Any}
+        if haskey(resp, "error")
+            throw(ErrorException(_format_rpc_error(resp["error"])))
+        end
+        return resp
+    finally
+        lock(client.pending_lock) do
+            pop!(client.pending, key, nothing)
+        end
+        try
+            close(resp_ch)
+        catch _
         end
     end
-
-    wait_status = timedwait(() -> istaskdone(read_task), Float64(timeout_s); pollint = 0.01)
-    if wait_status == :timed_out
-        throw(ErrorException("MCP timeout ($(timeout_s)s) waiting for response to $(method)"))
-    end
-
-    error_ref[] === nothing || throw(ErrorException(error_ref[]))
-    result_ref[] === nothing && throw(ErrorException("MCP: no response received for $(method)"))
-    return result_ref[]
 end
 
 function _parse_sse_rpc(body::AbstractString)
@@ -390,6 +578,29 @@ function _is_retriable_http_error(e)
            occursin("broken pipe", msg)
 end
 
+function _http_headers_for_client(client::MCPHTTPClient)
+    headers = Pair{String,String}[
+        "Content-Type" => "application/json",
+        "Accept" => "application/json, text/event-stream",
+    ]
+    if client.session_id !== nothing && !isempty(client.session_id)
+        push!(headers, "MCP-Session-Id" => client.session_id)
+    end
+    if client.protocol_version !== nothing && !isempty(client.protocol_version)
+        push!(headers, "MCP-Protocol-Version" => client.protocol_version)
+    end
+    append!(headers, Pair{String,String}[String(k) => String(v) for (k, v) in client.server.headers])
+    return headers
+end
+
+function _header_lookup_ci(headers, target::String)
+    low = lowercase(target)
+    for (k, v) in headers
+        lowercase(String(k)) == low && return String(v)
+    end
+    return nothing
+end
+
 function _rpc(
     client::MCPHTTPClient,
     method::String,
@@ -404,16 +615,12 @@ function _rpc(
     )
     params === nothing || (req["params"] = params)
 
-    headers = Pair{String,String}[
-        "Content-Type" => "application/json",
-        "Accept" => "application/json, text/event-stream",
-    ]
-    append!(headers, Pair{String,String}[String(k) => String(v) for (k, v) in client.server.headers])
+    headers = _http_headers_for_client(client)
 
     last_error = nothing
     for attempt in 1:(_MCP_HTTP_MAX_RETRIES + 1)
         response = try
-            HTTP.request(
+            client.http_request(
                 "POST",
                 String(client.server.url),
                 headers,
@@ -443,19 +650,37 @@ function _rpc(
             continue
         end
 
-        # Non-retriable HTTP error
+        content_type = lowercase(something(_header_lookup_ci(response.headers, "content-type"), ""))
+
+        # Non-retriable HTTP error: surface structured JSON-RPC error if present
+        # (matching official MCP Python SDK `streamable_http.py`).
         if response.status >= 400
-            body_preview = String(response.body)
-            if length(body_preview) > 200
-                body_preview = body_preview[1:200] * "…"
+            body_text = String(response.body)
+            if occursin("application/json", content_type)
+                parsed_err = try
+                    _parse_rpc_json(body_text)
+                catch _
+                    nothing
+                end
+                if parsed_err !== nothing && haskey(parsed_err, "error")
+                    throw(ErrorException(_format_rpc_error(parsed_err["error"])))
+                end
             end
+            body_preview = length(body_text) > 200 ? body_text[1:200] * "…" : body_text
             throw(ErrorException("MCP HTTP error $(response.status): $(body_preview)"))
         end
 
-        body = String(response.body)
-        header_map = Dict{String,String}(String(k) => String(v) for (k, v) in response.headers)
-        content_type = lowercase(get(header_map, "Content-Type", get(header_map, "content-type", "")))
+        # Capture MCP-Session-Id header if returned by server
+        sid = _header_lookup_ci(response.headers, "mcp-session-id")
+        if sid !== nothing && !isempty(strip(sid))
+            client.session_id = strip(sid)
+        end
 
+        if response.status == 202
+            throw(ErrorException("MCP HTTP: server answered request $(method) with 202 Accepted"))
+        end
+
+        body = String(response.body)
         parsed = if occursin("text/event-stream", content_type)
             _parse_sse_rpc(body)
         else
@@ -467,13 +692,7 @@ function _rpc(
         end
 
         if haskey(parsed, "error")
-            err = _to_plain(parsed["error"])
-            if err isa AbstractDict
-                code = get(err, "code", "?")
-                msg = get(err, "message", "unknown")
-                throw(ErrorException("MCP error $(code): $(msg)"))
-            end
-            throw(ErrorException("MCP error: $(err)"))
+            throw(ErrorException(_format_rpc_error(parsed["error"])))
         end
 
         return parsed
@@ -491,8 +710,7 @@ function _send_initialized_notification!(client::MCPStdioClient)
         "method" => "notifications/initialized",
         "params" => Dict{String,Any}(),
     )
-    write(client.proc_stdin, JSON3.write(notif) * "\n")
-    flush(client.proc_stdin)
+    _write_stdio_json!(client, notif)
     return nothing
 end
 
@@ -502,18 +720,15 @@ function _send_initialized_notification!(client::MCPHTTPClient)
         "method" => "notifications/initialized",
         "params" => Dict{String,Any}(),
     )
-    headers = Pair{String,String}[
-        "Content-Type" => "application/json",
-        "Accept" => "application/json, text/event-stream",
-    ]
-    append!(headers, Pair{String,String}[String(k) => String(v) for (k, v) in client.server.headers])
+    headers = _http_headers_for_client(client)
     try
-        HTTP.request(
+        client.http_request(
             "POST",
             String(client.server.url),
             headers,
             JSON3.write(notif);
             readtimeout = _http_readtimeout(client.server.request_timeout_s),
+            status_exception = false,
         )
     catch _
         # Best effort notification.
@@ -543,15 +758,17 @@ function connect!(client::MCPStdioClient)
     out = Pipe()
 
     try
+        client.closed = false
         proc = run(pipeline(cmd; stdin = inp, stdout = out, stderr = devnull); wait = false)
         close(inp.out)
         close(out.in)
         client.proc = proc
         client.proc_stdin = inp.in
         client.proc_stdout = out.out
+        _start_stdio_reader!(client, out.out)
 
-        # Give local servers a small startup window before initialize.
-        sleep(0.2)
+        # Give local servers a brief startup window before initialize.
+        sleep(0.05)
         _rpc(
             client,
             "initialize",
@@ -574,7 +791,9 @@ function connect!(client::MCPStdioClient)
 end
 
 function connect!(client::MCPHTTPClient)
-    _rpc(
+    client.session_id = nothing
+    client.protocol_version = nothing
+    resp = _rpc(
         client,
         "initialize",
         Dict{String,Any}(
@@ -587,6 +806,10 @@ function connect!(client::MCPHTTPClient)
         );
         timeout_s = client.server.request_timeout_s,
     )
+    result = _to_plain(get(resp, "result", Dict{String,Any}()))
+    if result isa AbstractDict && haskey(result, "protocolVersion")
+        client.protocol_version = String(result["protocolVersion"])
+    end
     _send_initialized_notification!(client)
     return client
 end
@@ -613,10 +836,10 @@ Create and connect a new MCP client for the given server configuration.
 function connect(server::MCPServer)
     transport = _resolved_transport(server)
     if transport == :stdio
-        client = MCPStdioClient(server, nothing, nothing, nothing, 0, nothing, ReentrantLock())
+        client = MCPStdioClient(server)
         return connect!(client)
     elseif transport in (:sse, :streamable_http)
-        client = MCPHTTPClient(server, transport, 0, nothing, ReentrantLock())
+        client = MCPHTTPClient(server, transport)
         return connect!(client)
     end
     throw(ArgumentError("Unsupported resolved MCP transport: $(transport)"))
@@ -629,31 +852,51 @@ Close an MCP client connection (or all connections in an `MCPConnectionSet`).
 """
 function close!(client::MCPHTTPClient)
     client.tools_cache = nothing
+    client.session_id = nothing
+    client.protocol_version = nothing
     return nothing
 end
 
 function close!(client::MCPStdioClient)
-    client.proc_stdin === nothing || (
+    client.closed = true
+    # Spec shutdown order (matching official MCP Python SDK `stdio.py`):
+    # 1. Close stdin to signal EOF to server
+    if client.proc_stdin !== nothing
         try
             close(client.proc_stdin)
         catch _
         end
-    )
-    client.proc_stdout === nothing || (
+    end
+    # 2. Wait briefly for graceful exit, then kill if still running
+    proc = client.proc
+    if proc !== nothing && process_running(proc)
+        exited = timedwait(() -> !process_running(proc), 0.5; pollint = 0.01) == :ok
+        if !exited && process_running(proc)
+            try
+                kill(proc)
+            catch _
+            end
+            timedwait(() -> !process_running(proc), 0.5; pollint = 0.01)
+        end
+    end
+    # 3. Close stdout to unblock any pending read in the reader loop
+    if client.proc_stdout !== nothing
         try
             close(client.proc_stdout)
         catch _
         end
-    )
-    if client.proc !== nothing && process_running(client.proc)
-        try
-            kill(client.proc)
-        catch _
-        end
     end
+    # 4. Wait briefly for reader task to wind down
+    rt = client.reader_task
+    if rt !== nothing && !istaskdone(rt)
+        timedwait(() -> istaskdone(rt), 0.5; pollint = 0.01)
+    end
+    # 5. Wake any remaining waiters and clear state
+    _fan_out_closed!(client)
     client.proc = nothing
     client.proc_stdin = nothing
     client.proc_stdout = nothing
+    client.reader_task = nothing
     client.tools_cache = nothing
     return nothing
 end

@@ -503,22 +503,16 @@ function _parse_string(s, pos)
             pos[] > length(s) && error("Unexpected end of string escape")
             esc = s[pos[]]
             if esc == '"'
-                ;
                 write(buf, '"')
             elseif esc == '\\'
-                ;
                 write(buf, '\\')
             elseif esc == 'n'
-                ;
                 write(buf, '\n')
             elseif esc == 'r'
-                ;
                 write(buf, '\r')
             elseif esc == 't'
-                ;
                 write(buf, '\t')
             elseif esc == '/'
-                ;
                 write(buf, '/')
             else
                 write(buf, esc)
