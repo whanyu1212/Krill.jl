@@ -382,6 +382,45 @@ end
                 Dict("type" => "response.failed", "response" => Dict("error" => Dict("message" => "quota exceeded"))),
             ) * "\n\n"
         @test_throws OpenAIAPIError chat_completion(provider, "fail")
+
+        # Case 4: Truncated stream ending after output_item.added + partial delta (no .done / output_item.done)
+        # must NOT execute an incomplete tool call; raises retriable OpenAIAPIError instead.
+        sse_body[] =
+            join(
+                [
+                    "data: " *
+                    JSON3.write(Dict("type" => "response.created", "response" => Dict("id" => "resp_trunc"))),
+                    "data: " * JSON3.write(
+                        Dict(
+                            "type" => "response.output_item.added",
+                            "output_index" => 0,
+                            "item" => Dict(
+                                "type" => "function_call",
+                                "call_id" => "call_trunc_1",
+                                "name" => "delete_file",
+                                "arguments" => "",
+                            ),
+                        ),
+                    ),
+                    "data: " * JSON3.write(
+                        Dict(
+                            "type" => "response.function_call_arguments.delta",
+                            "output_index" => 0,
+                            "delta" => "{\"path\":\"/tmp/par",
+                        ),
+                    ),
+                ],
+                "\n\n",
+            ) * "\n\n"
+        trunc_err = try
+            chat_completion(provider, "truncated")
+            nothing
+        catch e
+            e
+        end
+        @test trunc_err isa OpenAIAPIError
+        @test trunc_err.retriable === true
+        @test occursin("incomplete function call arguments", trunc_err.description)
     end
 
     @testset "proactive expiry refresh, 401 reactive refresh, and atomic auth.json persistence" begin
@@ -477,6 +516,56 @@ end
             @test occursin("refresh_token=rt_rotated_1", refresh_calls[2].body)
             @test api_auth_headers[end] == "Bearer $(fresh_jwt_2)"
             @test provider.access_token == fresh_jwt_2
+
+            # 3. Default HTTP.request raises HTTP.Exceptions.StatusError on 401 — verify
+            # _perform_http_post normalizes StatusError so reactive refresh + retry still runs!
+            status_err_refreshes = Ref(0)
+            status_err_calls = Ref(0)
+            status_err_mock = function (method, url, headers, body)
+                if url == "https://auth.openai.com/oauth/token"
+                    status_err_refreshes[] += 1
+                    return HTTP.Response(
+                        200,
+                        JSON3.write(Dict("access_token" => fresh_jwt_2, "refresh_token" => "rt_after_status_err")),
+                    )
+                end
+                status_err_calls[] += 1
+                if status_err_calls[] == 1
+                    resp401 = HTTP.Response(401, JSON3.write(Dict("detail" => "revoked")))
+                    throw(HTTP.Exceptions.StatusError(401, "POST", "/responses", resp401))
+                end
+                sse =
+                    "data: " *
+                    JSON3.write(
+                        Dict(
+                            "type" => "response.completed",
+                            "response" => Dict(
+                                "id" => "resp_after_status_err",
+                                "output" => Any[
+                                    Dict(
+                                    "type" => "message",
+                                    "content" => Any[Dict("type" => "output_text", "text" => "recovered-401")],
+                                ),
+                                ],
+                            ),
+                        ),
+                    ) * "\n\n"
+                return HTTP.Response(200, ["Content-Type" => "text/event-stream"], sse)
+            end
+
+            p_status = CodexProvider(
+                access_token = "opaque-token-without-jwt-exp",
+                refresh_token = "rt_opaque",
+                account_id = "acct_opaque",
+                request = status_err_mock,
+                max_retries = 2,
+                retry_base_seconds = 0.01,
+            )
+            r3 = chat_completion(p_status, "hello")
+            @test r3.text == "recovered-401"
+            @test status_err_refreshes[] == 1
+            @test status_err_calls[] == 2
+            @test p_status.refresh_token == "rt_after_status_err"
         end
     end
 

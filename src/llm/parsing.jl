@@ -1006,6 +1006,8 @@ function _parse_codex_sse_response(body::AbstractString, endpoint_label::String)
     # Track in-flight function calls by output_index for delta / .done argument assembly
     inflight_calls = Dict{Int,Dict{String,Any}}()
     saw_arg_deltas = Set{Int}()
+    completed_arg_indices = Set{Int}()
+    done_output_indices = Set{Int}()
     saw_any_event = false
 
     # Collect SSE data payloads (supports both single-line and multi-line `data:` blocks)
@@ -1091,13 +1093,15 @@ function _parse_codex_sse_response(body::AbstractString, endpoint_label::String)
                 if !(oidx in saw_arg_deltas) || isempty(strip(String(entry["arguments"])))
                     entry["arguments"] = String(args_str)
                 end
+                push!(completed_arg_indices, oidx)
             end
         elseif etype == "response.output_item.done"
             item = get(ev, "item", nothing)
             if item isa AbstractDict
                 plain_item = Dict{String,Any}(String(k) => v for (k, v) in pairs(item))
+                oidx = Int(get(ev, "output_index", -1))
+                oidx >= 0 && push!(done_output_indices, oidx)
                 if get(plain_item, "type", "") == "function_call"
-                    oidx = Int(get(ev, "output_index", -1))
                     if oidx >= 0 && haskey(inflight_calls, oidx)
                         tracked = inflight_calls[oidx]
                         if isempty(strip(String(get(plain_item, "arguments", "")))) &&
@@ -1142,7 +1146,23 @@ function _parse_codex_sse_response(body::AbstractString, endpoint_label::String)
 
     saw_any_event || throw(OpenAIAPIError(endpoint_label, "No valid SSE events in Codex response", 0, false))
 
-    # Extract from completed_response if present, then backfill from streamed items/deltas
+    # Reject truncated streams where any function_call started but never completed arguments or output_item.done
+    if completed_response === nothing && !isempty(inflight_calls)
+        for oidx in sort(collect(keys(inflight_calls)))
+            if !(oidx in done_output_indices) && !(oidx in completed_arg_indices)
+                throw(
+                    OpenAIAPIError(
+                        endpoint_label,
+                        "Codex SSE stream ended with incomplete function call arguments",
+                        0,
+                        true,
+                    ),
+                )
+            end
+        end
+    end
+
+    # Extract from completed_response if present, then backfill from completed streamed items
     parsed_completed = completed_response === nothing ? nothing : JSON3.read(JSON3.write(completed_response))
     usage = parsed_completed === nothing ? nothing : _extract_usage(parsed_completed)
     text = parsed_completed === nothing ? "" : _extract_output_text(parsed_completed)
@@ -1164,7 +1184,7 @@ function _parse_codex_sse_response(body::AbstractString, endpoint_label::String)
         end
     end
 
-    # Backfill tool calls from done_items (or inflight_calls if stream ended before output_item.done)
+    # Backfill tool calls from completed done_items (or inflight_calls that explicitly completed arguments)
     if isempty(tool_calls)
         for item in done_items
             get(item, "type", "") == "function_call" || continue
@@ -1174,6 +1194,7 @@ function _parse_codex_sse_response(body::AbstractString, endpoint_label::String)
     end
     if isempty(tool_calls) && !isempty(inflight_calls)
         for oidx in sort(collect(keys(inflight_calls)))
+            oidx in completed_arg_indices || continue
             tc = _codex_item_to_tool_call(inflight_calls[oidx], length(tool_calls) + 1)
             tc === nothing || push!(tool_calls, tc)
         end

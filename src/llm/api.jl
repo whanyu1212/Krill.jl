@@ -69,6 +69,17 @@ function _extract_error_description(body::AbstractString, fallback::AbstractStri
     return String(fallback)
 end
 
+function _perform_http_post(request_fn::Function, url::AbstractString, headers, body)
+    try
+        return request_fn("POST", url, headers, body)
+    catch e
+        if e isa HTTP.Exceptions.StatusError && e.response isa HTTP.Response
+            return e.response
+        end
+        rethrow()
+    end
+end
+
 function _refresh_codex_tokens!(provider::CodexProvider; force::Bool = false)
     lock(provider.auth_lock) do
         if !force && !_codex_token_needs_refresh(provider.access_token)
@@ -102,7 +113,7 @@ function _refresh_codex_tokens!(provider::CodexProvider; force::Bool = false)
         ]
 
         response = try
-            provider.request("POST", provider.token_url, headers, form_body)
+            _perform_http_post(provider.request, provider.token_url, headers, form_body)
         catch e
             @warn "Codex OAuth token refresh transport error" error=sprint(showerror, e)
             throw(
@@ -251,7 +262,7 @@ function _post_json(
 
     for attempt in 1:attempts
         response = try
-            provider.request("POST", url, headers, body)
+            _perform_http_post(provider.request, url, headers, body)
         catch e
             if attempt < attempts
                 _retry_sleep(attempt, retry_config, provider)
