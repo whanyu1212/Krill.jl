@@ -9,6 +9,7 @@ module LLM
 # - Gemini discovery schema (v1beta): https://generativelanguage.googleapis.com/$discovery/rest?version=v1beta
 
 using Base64
+using Dates
 using HTTP
 using JSON3
 
@@ -22,6 +23,10 @@ export AbstractLLMProvider,
     OpenAIProvider,
     GeminiProvider,
     GeminiOpenAICompatProvider,
+    OpenAICompatProvider,
+    CodexProvider,
+    default_codex_auth_path,
+    load_codex_auth,
     OpenAIAPIError,
     LLMToolCall,
     LLMUsage,
@@ -30,6 +35,7 @@ export AbstractLLMProvider,
     chat_completion,
     make_llm_processor
 
+include("codex_auth.jl")
 include("providers.jl")
 include("api.jl")
 include("context.jl")

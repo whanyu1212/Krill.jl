@@ -112,10 +112,12 @@ function _extract_chat_output_text(parsed)
     msg = choice[:message]
     haskey(msg, :content) || return ""
     content = msg[:content]
+    content === nothing && return ""
 
     if content isa AbstractString
         return String(content)
     end
+    content isa AbstractVector || return ""
 
     chunks = String[]
     for part in content
@@ -190,6 +192,44 @@ function _extract_chat_tool_calls(parsed)
     return calls
 end
 
+function _tools_responses_to_chat(tools)
+    tools === nothing && return nothing
+    converted = Any[]
+    for item in tools
+        item isa AbstractDict || continue
+        plain = _to_plain(item)
+        t = String(get(plain, "type", ""))
+        if t == "function"
+            if haskey(plain, "function") && plain["function"] isa AbstractDict
+                push!(converted, plain)
+            elseif haskey(plain, "name")
+                fn = Dict{String,Any}("name" => String(plain["name"]))
+                haskey(plain, "description") && (fn["description"] = String(plain["description"]))
+                haskey(plain, "parameters") && (fn["parameters"] = plain["parameters"])
+                haskey(plain, "strict") && (fn["strict"] = plain["strict"])
+                push!(converted, Dict{String,Any}("type" => "function", "function" => fn))
+            end
+        end
+    end
+    return isempty(converted) ? nothing : converted
+end
+
+function _tool_choice_responses_to_chat(tool_choice)
+    tool_choice === nothing && return nothing
+    tool_choice isa AbstractString && return String(tool_choice)
+    if tool_choice isa AbstractDict
+        plain = _to_plain(tool_choice)
+        if get(plain, "type", "") == "function" && haskey(plain, "name") && !haskey(plain, "function")
+            return Dict{String,Any}(
+                "type" => "function",
+                "function" => Dict{String,Any}("name" => String(plain["name"])),
+            )
+        end
+        return plain
+    end
+    return tool_choice
+end
+
 function _responses_messages_to_chat_messages(
     instructions::Union{Nothing,AbstractString},
     input_messages::Vector{Any},
@@ -200,13 +240,42 @@ function _responses_messages_to_chat_messages(
     end
 
     for msg in input_messages
+        msg isa AbstractDict || continue
         role = haskey(msg, "role") ? String(msg["role"]) : "user"
-        raw_content = haskey(msg, "content") ? msg["content"] : Any[]
-        mapped_content = Any[]
 
+        # Pass through already-formed Chat Completions tool / assistant tool_calls messages
+        if role == "tool" && haskey(msg, "tool_call_id")
+            push!(
+                out,
+                Dict{String,Any}(
+                    "role" => "tool",
+                    "tool_call_id" => String(msg["tool_call_id"]),
+                    "content" => String(get(msg, "content", "")),
+                ),
+            )
+            continue
+        end
+        if role == "assistant" && haskey(msg, "tool_calls")
+            entry = Dict{String,Any}(
+                "role" => "assistant",
+                "tool_calls" => _to_plain(msg["tool_calls"]),
+            )
+            content_val = get(msg, "content", nothing)
+            entry["content"] = content_val === nothing ? nothing : String(content_val)
+            push!(out, entry)
+            continue
+        end
+
+        raw_content = haskey(msg, "content") ? msg["content"] : Any[]
+        if raw_content isa AbstractString
+            push!(out, Dict{String,Any}("role" => role, "content" => String(raw_content)))
+            continue
+        end
+
+        mapped_content = Any[]
         for part in raw_content
             ptype = haskey(part, "type") ? String(part["type"]) : ""
-            if ptype == "input_text" || ptype == "output_text"
+            if ptype == "input_text" || ptype == "output_text" || ptype == "text"
                 push!(mapped_content, Dict{String,Any}(
                     "type" => "text",
                     "text" => String(get(part, "text", "")),
@@ -221,8 +290,7 @@ function _responses_messages_to_chat_messages(
                     ),
                 )
             elseif ptype == "input_file"
-                # Gemini OpenAI-compat chat endpoint has a reduced schema;
-                # keep file references as plain text context here.
+                # Chat Completions has a reduced file schema; keep file references as plain text context.
                 if haskey(part, "file_url")
                     push!(
                         mapped_content,
@@ -250,9 +318,12 @@ function _responses_messages_to_chat_messages(
         end
 
         if isempty(mapped_content)
-            push!(mapped_content, Dict{String,Any}("type" => "text", "text" => ""))
+            push!(out, Dict{String,Any}("role" => role, "content" => ""))
+        elseif length(mapped_content) == 1 && mapped_content[1]["type"] == "text"
+            push!(out, Dict{String,Any}("role" => role, "content" => String(mapped_content[1]["text"])))
+        else
+            push!(out, Dict{String,Any}("role" => role, "content" => mapped_content))
         end
-        push!(out, Dict{String,Any}("role" => role, "content" => mapped_content))
     end
     return out
 end
@@ -821,25 +892,31 @@ end
 # Unified interface: dispatch on provider type to call the correct format-specific extractor.
 
 _extract_text(::OpenAIProvider, parsed) = _extract_output_text(parsed)
-_extract_text(::GeminiOpenAICompatProvider, parsed) = _extract_chat_output_text(parsed)
+_extract_text(::CodexProvider, parsed) = _extract_output_text(parsed)
+_extract_text(::_ChatCompletionsProvider, parsed) = _extract_chat_output_text(parsed)
 _extract_text(::GeminiProvider, parsed) = _extract_gemini_output_text(parsed)
 
 _extract_response_usage(::OpenAIProvider, parsed) = _extract_usage(parsed)
-_extract_response_usage(::GeminiOpenAICompatProvider, parsed) = _extract_chat_usage(parsed)
+_extract_response_usage(::CodexProvider, parsed) = _extract_usage(parsed)
+_extract_response_usage(::_ChatCompletionsProvider, parsed) = _extract_chat_usage(parsed)
 _extract_response_usage(::GeminiProvider, parsed) = _extract_gemini_usage(parsed)
 
 _extract_tool_calls(::OpenAIProvider, parsed) = _extract_responses_tool_calls(parsed)
-_extract_tool_calls(::GeminiOpenAICompatProvider, parsed) = _extract_chat_tool_calls(parsed)
+_extract_tool_calls(::CodexProvider, parsed) = _extract_responses_tool_calls(parsed)
+_extract_tool_calls(::_ChatCompletionsProvider, parsed) = _extract_chat_tool_calls(parsed)
 _extract_tool_calls(::GeminiProvider, parsed) = _extract_gemini_tool_calls(parsed)
 
 function _extract_response_id(::OpenAIProvider, parsed)
+    haskey(parsed, :id) ? String(parsed[:id]) : nothing
+end
+function _extract_response_id(::CodexProvider, parsed)
     haskey(parsed, :id) ? String(parsed[:id]) : nothing
 end
 function _extract_response_id(::GeminiProvider, parsed)
     haskey(parsed, :responseId) ? String(parsed[:responseId]) :
     (haskey(parsed, :id) ? String(parsed[:id]) : nothing)
 end
-function _extract_response_id(::GeminiOpenAICompatProvider, parsed)
+function _extract_response_id(::_ChatCompletionsProvider, parsed)
     haskey(parsed, :id) ? String(parsed[:id]) : nothing
 end
 
@@ -857,4 +934,277 @@ function _parse_and_build_response(provider::AbstractLLMProvider, body::Abstract
         _extract_tool_calls(provider, parsed),
         _extract_response_id(provider, parsed),
     )
+end
+
+function _codex_extract_output_item_text(item::AbstractDict)
+    chunks = String[]
+    content = get(item, "content", nothing)
+    content isa AbstractVector || return ""
+    for part in content
+        part isa AbstractDict || continue
+        ptype = String(get(part, "type", ""))
+        if ptype == "output_text" || ptype == "text"
+            txt = get(part, "text", nothing)
+            txt !== nothing && push!(chunks, String(txt))
+        end
+    end
+    return join(chunks, "\n")
+end
+
+function _codex_item_to_tool_call(item::AbstractDict, idx::Int)
+    name = String(get(item, "name", ""))
+    isempty(name) && return nothing
+    call_id = if haskey(item, "call_id") && item["call_id"] !== nothing && !isempty(String(item["call_id"]))
+        String(item["call_id"])
+    elseif haskey(item, "id") && item["id"] !== nothing && !isempty(String(item["id"]))
+        String(item["id"])
+    else
+        "call_$(idx)"
+    end
+    args = _parse_tool_arguments(get(item, "arguments", Dict{String,Any}()))
+    return LLMToolCall(call_id, name, args)
+end
+
+"""
+    _parse_codex_sse_response(body::AbstractString, endpoint_label::String) -> LLMResponse
+
+Parse a ChatGPT/Codex Responses API SSE stream (or plain JSON fallback) into an `LLMResponse`.
+Handles known Codex backend stream shapes:
+- `response.completed` containing full `output`
+- `response.completed` with empty `output: []` (backfilled from `response.output_item.done` / deltas)
+- Stream ending after `response.output_item.done` without `response.completed`
+- Models emitting `response.function_call_arguments.done` without prior `.delta` events
+"""
+function _parse_codex_sse_response(body::AbstractString, endpoint_label::String)
+    trimmed = strip(String(body))
+    isempty(trimmed) && throw(OpenAIAPIError(endpoint_label, "Empty response from Codex backend", 0, true))
+
+    # Plain JSON fallback (e.g. direct JSON mock or proxy response)
+    if startswith(trimmed, "{")
+        parsed = try
+            JSON3.read(trimmed)
+        catch e
+            throw(OpenAIAPIError(endpoint_label, "Invalid JSON response: $(sprint(showerror, e))", 0, false))
+        end
+        if haskey(parsed, :error) && parsed[:error] !== nothing
+            msg = _extract_error_description(trimmed, "Codex backend error")
+            throw(OpenAIAPIError(endpoint_label, msg, 0, false))
+        end
+        return LLMResponse(
+            _extract_output_text(parsed),
+            _extract_usage(parsed),
+            parsed,
+            _extract_responses_tool_calls(parsed),
+            haskey(parsed, :id) ? String(parsed[:id]) : nothing,
+        )
+    end
+
+    response_id = nothing
+    completed_response = nothing
+    text_deltas = IOBuffer()
+    done_items = Dict{String,Any}[]
+    # Track in-flight function calls by output_index for delta / .done argument assembly
+    inflight_calls = Dict{Int,Dict{String,Any}}()
+    saw_arg_deltas = Set{Int}()
+    completed_arg_indices = Set{Int}()
+    done_output_indices = Set{Int}()
+    saw_any_event = false
+
+    # Collect SSE data payloads (supports both single-line and multi-line `data:` blocks)
+    data_lines = String[]
+    events_raw = String[]
+    for raw_line in split(String(body), '\n')
+        line = endswith(raw_line, '\r') ? raw_line[1:(end - 1)] : raw_line
+        if isempty(line)
+            if !isempty(data_lines)
+                push!(events_raw, join(data_lines, "\n"))
+                empty!(data_lines)
+            end
+        elseif startswith(line, "data:")
+            val = strip(line[6:end])
+            push!(data_lines, val)
+        end
+    end
+    if !isempty(data_lines)
+        push!(events_raw, join(data_lines, "\n"))
+    end
+
+    for raw_data in events_raw
+        (isempty(raw_data) || raw_data == "[DONE]") && continue
+        ev = try
+            _to_plain(JSON3.read(raw_data))
+        catch _
+            continue
+        end
+        ev isa AbstractDict || continue
+        saw_any_event = true
+
+        etype = String(get(ev, "type", ""))
+        if etype == "response.created"
+            resp = get(ev, "response", nothing)
+            if resp isa AbstractDict && haskey(resp, "id") && resp["id"] !== nothing
+                response_id = String(resp["id"])
+            end
+        elseif etype == "response.output_text.delta"
+            delta = get(ev, "delta", nothing)
+            delta isa AbstractString && write(text_deltas, delta)
+        elseif etype == "response.output_item.added"
+            item = get(ev, "item", nothing)
+            if item isa AbstractDict && get(item, "type", "") == "function_call"
+                oidx = Int(get(ev, "output_index", length(inflight_calls)))
+                inflight_calls[oidx] = Dict{String,Any}(
+                    "type" => "function_call",
+                    "call_id" => String(get(item, "call_id", get(item, "id", "call_$(oidx + 1)"))),
+                    "name" => String(get(item, "name", "")),
+                    "arguments" => String(get(item, "arguments", "")),
+                )
+            end
+        elseif etype == "response.function_call_arguments.delta"
+            oidx = Int(get(ev, "output_index", 0))
+            delta = get(ev, "delta", nothing)
+            if delta isa AbstractString
+                entry = get!(
+                    inflight_calls,
+                    oidx,
+                    Dict{String,Any}(
+                        "type" => "function_call",
+                        "call_id" => "call_$(oidx + 1)",
+                        "name" => "",
+                        "arguments" => "",
+                    ),
+                )
+                entry["arguments"] = String(entry["arguments"]) * String(delta)
+                push!(saw_arg_deltas, oidx)
+            end
+        elseif etype == "response.function_call_arguments.done"
+            oidx = Int(get(ev, "output_index", 0))
+            args_str = get(ev, "arguments", nothing)
+            if args_str isa AbstractString
+                entry = get!(
+                    inflight_calls,
+                    oidx,
+                    Dict{String,Any}(
+                        "type" => "function_call",
+                        "call_id" => "call_$(oidx + 1)",
+                        "name" => "",
+                        "arguments" => "",
+                    ),
+                )
+                if !(oidx in saw_arg_deltas) || isempty(strip(String(entry["arguments"])))
+                    entry["arguments"] = String(args_str)
+                end
+                push!(completed_arg_indices, oidx)
+            end
+        elseif etype == "response.output_item.done"
+            item = get(ev, "item", nothing)
+            if item isa AbstractDict
+                plain_item = Dict{String,Any}(String(k) => v for (k, v) in pairs(item))
+                oidx = Int(get(ev, "output_index", -1))
+                oidx >= 0 && push!(done_output_indices, oidx)
+                if get(plain_item, "type", "") == "function_call"
+                    if oidx >= 0 && haskey(inflight_calls, oidx)
+                        tracked = inflight_calls[oidx]
+                        if isempty(strip(String(get(plain_item, "arguments", "")))) &&
+                           !isempty(strip(String(tracked["arguments"])))
+                            plain_item["arguments"] = tracked["arguments"]
+                        end
+                        if isempty(strip(String(get(plain_item, "name", "")))) && !isempty(tracked["name"])
+                            plain_item["name"] = tracked["name"]
+                        end
+                        if isempty(strip(String(get(plain_item, "call_id", "")))) && !isempty(tracked["call_id"])
+                            plain_item["call_id"] = tracked["call_id"]
+                        end
+                    end
+                end
+                push!(done_items, plain_item)
+            end
+        elseif etype == "response.completed" || etype == "response.done"
+            resp = get(ev, "response", nothing)
+            if resp isa AbstractDict
+                completed_response = resp
+                if haskey(resp, "id") && resp["id"] !== nothing
+                    response_id = String(resp["id"])
+                end
+            end
+        elseif etype == "response.failed" || etype == "error"
+            err_obj = if etype == "response.failed"
+                resp = get(ev, "response", nothing)
+                resp isa AbstractDict ? get(resp, "error", nothing) : nothing
+            else
+                get(ev, "error", ev)
+            end
+            msg = if err_obj isa AbstractDict && haskey(err_obj, "message")
+                String(err_obj["message"])
+            elseif err_obj isa AbstractString
+                String(err_obj)
+            else
+                "Codex stream error ($(etype))"
+            end
+            throw(OpenAIAPIError(endpoint_label, msg, 0, false))
+        end
+    end
+
+    saw_any_event || throw(OpenAIAPIError(endpoint_label, "No valid SSE events in Codex response", 0, false))
+
+    # Reject truncated streams where any function_call started but never completed arguments or output_item.done
+    if completed_response === nothing && !isempty(inflight_calls)
+        for oidx in sort(collect(keys(inflight_calls)))
+            if !(oidx in done_output_indices) && !(oidx in completed_arg_indices)
+                throw(
+                    OpenAIAPIError(
+                        endpoint_label,
+                        "Codex SSE stream ended with incomplete function call arguments",
+                        0,
+                        true,
+                    ),
+                )
+            end
+        end
+    end
+
+    # Extract from completed_response if present, then backfill from completed streamed items
+    parsed_completed = completed_response === nothing ? nothing : JSON3.read(JSON3.write(completed_response))
+    usage = parsed_completed === nothing ? nothing : _extract_usage(parsed_completed)
+    text = parsed_completed === nothing ? "" : _extract_output_text(parsed_completed)
+    tool_calls = parsed_completed === nothing ? LLMToolCall[] : _extract_responses_tool_calls(parsed_completed)
+
+    # Backfill text from done_items or accumulated text_deltas when completed output was empty or missing
+    if isempty(text)
+        msg_chunks = String[]
+        for item in done_items
+            if get(item, "type", "") == "message"
+                chunk = _codex_extract_output_item_text(item)
+                isempty(chunk) || push!(msg_chunks, chunk)
+            end
+        end
+        if !isempty(msg_chunks)
+            text = join(msg_chunks, "\n")
+        else
+            text = String(take!(text_deltas))
+        end
+    end
+
+    # Backfill tool calls from completed done_items (or inflight_calls that explicitly completed arguments)
+    if isempty(tool_calls)
+        for item in done_items
+            get(item, "type", "") == "function_call" || continue
+            tc = _codex_item_to_tool_call(item, length(tool_calls) + 1)
+            tc === nothing || push!(tool_calls, tc)
+        end
+    end
+    if isempty(tool_calls) && !isempty(inflight_calls)
+        for oidx in sort(collect(keys(inflight_calls)))
+            oidx in completed_arg_indices || continue
+            tc = _codex_item_to_tool_call(inflight_calls[oidx], length(tool_calls) + 1)
+            tc === nothing || push!(tool_calls, tc)
+        end
+    end
+
+    raw_out =
+        completed_response !== nothing ? completed_response :
+        Dict{String,Any}(
+            "id" => response_id,
+            "output" => done_items,
+        )
+    return LLMResponse(text, usage, raw_out, tool_calls, response_id)
 end

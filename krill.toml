@@ -8,7 +8,7 @@
 # ---------------------------------------------------------------------------
 
 [provider]
-name    = "openai"              # "openai" or "gemini"
+name    = "openai"              # "openai", "gemini", "codex", or "openai_compat"
 model   = "gpt-5.4"
 api_key = "$OPENAI_API_KEY"
 
@@ -16,6 +16,17 @@ api_key = "$OPENAI_API_KEY"
 # name    = "gemini"
 # model   = "gemini-3.1-pro-preview"
 # api_key = "$GEMINI_API_KEY"
+
+# [provider]
+# name      = "codex"           # ChatGPT subscription OAuth (~/.codex/auth.json from `codex login`)
+# model     = "gpt-5.4"
+# # auth_path = "~/.codex/auth.json"
+
+# [provider]
+# name     = "openai_compat"    # Any OpenAI Chat Completions endpoint (xAI/Grok, Ollama, vLLM, etc.)
+# base_url = "https://api.x.ai/v1"
+# model    = "grok-4"
+# api_key  = "$XAI_API_KEY"
 
 # ---------------------------------------------------------------------------
 # Channels — set enabled = true for each channel you want to run.

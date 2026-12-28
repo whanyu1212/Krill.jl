@@ -590,7 +590,69 @@ function _continue_after_tool_calls(
     return chat_completion(provider, messages; instructions = instructions, cc_kwargs...)
 end
 
-# Fallback (GeminiOpenAICompat and others): append tool results as text
+# OpenAI-compatible Chat Completions: append assistant tool_calls + role="tool" messages
+function _continue_after_tool_calls(
+    provider::_ChatCompletionsProvider, current::LLMResponse, exec_result, messages,
+    instructions, cc_kwargs,
+)
+    tc_entries = Any[
+        Dict{String,Any}(
+            "id" => tc.id,
+            "type" => "function",
+            "function" => Dict{String,Any}(
+                "name" => tc.name,
+                "arguments" => String(JSON3.write(tc.arguments)),
+            ),
+        ) for tc in current.tool_calls
+    ]
+    push!(
+        messages,
+        Dict{String,Any}(
+            "role" => "assistant",
+            "content" => isempty(current.text) ? nothing : current.text,
+            "tool_calls" => tc_entries,
+        ),
+    )
+
+    for out_item in exec_result.openai_outputs
+        push!(
+            messages,
+            Dict{String,Any}(
+                "role" => "tool",
+                "tool_call_id" => String(out_item["call_id"]),
+                "content" => String(out_item["output"]),
+            ),
+        )
+    end
+
+    return chat_completion(provider, messages; instructions = instructions, cc_kwargs...)
+end
+
+# Codex subscription backend (store=false): stateless replay of function_call + function_call_output items
+function _continue_after_tool_calls(
+    provider::CodexProvider, current::LLMResponse, exec_result, messages,
+    instructions, cc_kwargs,
+)
+    for tc in current.tool_calls
+        # Omit `id` on replayed function_call items; Codex backend only requires call_id/name/arguments.
+        push!(
+            messages,
+            Dict{String,Any}(
+                "type" => "function_call",
+                "call_id" => tc.id,
+                "name" => tc.name,
+                "arguments" => String(JSON3.write(tc.arguments)),
+            ),
+        )
+    end
+    for out_item in exec_result.openai_outputs
+        push!(messages, out_item)
+    end
+
+    return chat_completion(provider, messages; instructions = instructions, cc_kwargs...)
+end
+
+# Fallback for any other custom AbstractLLMProvider: append tool results as text
 function _continue_after_tool_calls(
     provider::AbstractLLMProvider, current::LLMResponse, exec_result, messages,
     instructions, cc_kwargs,

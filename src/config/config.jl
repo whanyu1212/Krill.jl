@@ -3,7 +3,8 @@ module Config
 using TOML
 
 using ..ChannelInterface: AbstractChannel
-using ..LLM: AbstractLLMProvider, OpenAIProvider, GeminiProvider
+using ..LLM:
+    AbstractLLMProvider, OpenAIProvider, GeminiProvider, OpenAICompatProvider, CodexProvider, default_codex_auth_path
 using ..MCP: MCPServer, _normalize_transport
 using ..AgentModule: Agent, AgentHooks,
     MemoryConfig, BuiltinToolsConfig, SkillsConfig,
@@ -51,17 +52,38 @@ function _validate_config(cfg::Dict)
         push!(errors, "[provider] section is missing")
     else
         p = cfg["provider"]
-        name = get(p, "name", "")
-        if isempty(name)
-            push!(errors, "[provider] name is required (\"openai\" or \"gemini\")")
-        elseif !(lowercase(name) in ("openai", "gemini"))
-            push!(errors, "[provider] name \"$name\" is not supported — expected \"openai\" or \"gemini\"")
-        end
-        api_key = get(p, "api_key", "")
-        if isempty(api_key)
-            env_key = lowercase(get(p, "name", "")) == "gemini" ? "GEMINI_API_KEY" : "OPENAI_API_KEY"
-            if isempty(get(ENV, env_key, ""))
-                push!(errors, "[provider] api_key is empty and $env_key is not set in environment")
+        raw_name = strip(String(get(p, "name", "")))
+        name = _normalize_provider_name(raw_name)
+        if isempty(raw_name)
+            push!(errors, "[provider] name is required (\"openai\", \"gemini\", \"openai_compat\", or \"codex\")")
+        elseif !(name in ("openai", "gemini", "openai_compat", "codex"))
+            push!(
+                errors,
+                "[provider] name \"$raw_name\" is not supported — expected \"openai\", \"gemini\", \"openai_compat\", or \"codex\"",
+            )
+        elseif name in ("openai", "gemini")
+            api_key = String(get(p, "api_key", ""))
+            if isempty(api_key)
+                env_key = name == "gemini" ? "GEMINI_API_KEY" : "OPENAI_API_KEY"
+                if isempty(get(ENV, env_key, ""))
+                    push!(errors, "[provider] api_key is empty and $env_key is not set in environment")
+                end
+            end
+        elseif name == "openai_compat"
+            isempty(strip(String(get(p, "base_url", "")))) &&
+                push!(errors, "[provider] base_url is required when name = \"openai_compat\"")
+            isempty(strip(String(get(p, "model", "")))) &&
+                push!(errors, "[provider] model is required when name = \"openai_compat\"")
+        elseif name == "codex"
+            auth_path_raw = get(p, "auth_path", nothing)
+            resolved_auth =
+                (auth_path_raw === nothing || isempty(strip(String(auth_path_raw)))) ?
+                default_codex_auth_path() : expanduser(String(auth_path_raw))
+            if !isfile(resolved_auth)
+                push!(
+                    errors,
+                    "[provider] Codex auth file not found at $resolved_auth — run `codex login` or set provider.auth_path",
+                )
             end
         end
     end
