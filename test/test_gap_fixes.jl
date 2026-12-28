@@ -36,7 +36,8 @@ using JSON3
         @test msg.content_parts[1] isa TextPart
         @test msg.content_parts[2] isa BinaryPart
         @test msg.content_parts[2].media_type == "image/jpeg"
-        @test msg.content_parts[2].filename == "large_id"  # file_id stored in filename
+        @test msg.content_parts[2].url == "tg://file/large_id"  # file_id stored in tg:// URI
+        @test msg.content_parts[2].filename == "photo.jpg"
     end
 
     # --- Telegram document ---
@@ -61,6 +62,8 @@ using JSON3
         @test length(msg.content_parts) == 1  # no text, just document
         @test msg.content_parts[1] isa BinaryPart
         @test msg.content_parts[1].media_type == "application/pdf"
+        @test msg.content_parts[1].url == "tg://file/doc_file_id"
+        @test msg.content_parts[1].filename == "report.pdf"
     end
 
     # --- Telegram voice ---
