@@ -112,9 +112,11 @@ end
 # ---------------------------------------------------------------------------
 
 """
-    MemoryConfig(; enable, enable_consolidation, ...)
+    MemoryConfig(; enable, enable_consolidation, enable_memory_tools, ...)
 
-Configuration for memory persistence and LLM-driven consolidation.
+Configuration for memory persistence, bounded prompt injection, pure-Julia BM25
+(plus optional RRF embeddings) recall tools, tool-result clearing, and
+LLM-driven consolidation ("dreaming").
 """
 struct MemoryConfig
     enable::Bool
@@ -124,6 +126,18 @@ struct MemoryConfig
     consolidation_max_turn_chars::Int
     consolidation_max_turns::Int
     consolidation_max_failures::Int
+    enable_memory_tools::Bool
+    max_injected_lines::Int
+    max_injected_chars::Int
+    enable_tool_clearing::Bool
+    tool_clearing_keep_recent::Int
+    tool_clearing_threshold_chars::Int
+    enable_embeddings::Bool
+    embedding_provider::String
+    embedding_model::Union{Nothing,String}
+    embedding_api_key::Union{Nothing,String}
+    embedding_base_url::Union{Nothing,String}
+    async_consolidation::Bool
 end
 
 function MemoryConfig(;
@@ -134,11 +148,56 @@ function MemoryConfig(;
     consolidation_max_turn_chars::Int = 2_000,
     consolidation_max_turns::Int = 50,
     consolidation_max_failures::Int = 3,
+    enable_memory_tools::Bool = true,
+    max_injected_lines::Int = 200,
+    max_injected_chars::Int = 12_000,
+    enable_tool_clearing::Bool = true,
+    tool_clearing_keep_recent::Int = 2,
+    tool_clearing_threshold_chars::Int = 1_500,
+    enable_embeddings::Bool = false,
+    embedding_provider::AbstractString = "openai",
+    embedding_model::Union{Nothing,AbstractString} = nothing,
+    embedding_api_key::Union{Nothing,AbstractString} = nothing,
+    embedding_base_url::Union{Nothing,AbstractString} = nothing,
+    async_consolidation::Bool = false,
 )
-    MemoryConfig(enable, enable_consolidation,
-        consolidation_threshold_tokens, consolidation_max_output_tokens,
-        consolidation_max_turn_chars, consolidation_max_turns,
-        consolidation_max_failures)
+    max_injected_lines > 0 || throw(ArgumentError("max_injected_lines must be > 0"))
+    max_injected_chars > 0 || throw(ArgumentError("max_injected_chars must be > 0"))
+    tool_clearing_keep_recent >= 0 || throw(ArgumentError("tool_clearing_keep_recent must be >= 0"))
+    tool_clearing_threshold_chars >= 0 || throw(ArgumentError("tool_clearing_threshold_chars must be >= 0"))
+    prov = lowercase(strip(String(embedding_provider)))
+    prov in ("openai", "openai_compat", "gemini") ||
+        throw(ArgumentError("embedding_provider must be \"openai\", \"openai_compat\", or \"gemini\""))
+    emb_model =
+        embedding_model === nothing ? nothing :
+        (isempty(strip(String(embedding_model))) ? nothing : strip(String(embedding_model)))
+    emb_key =
+        embedding_api_key === nothing ? nothing :
+        (isempty(strip(String(embedding_api_key))) ? nothing : strip(String(embedding_api_key)))
+    emb_url =
+        embedding_base_url === nothing ? nothing :
+        (isempty(strip(String(embedding_base_url))) ? nothing : strip(String(embedding_base_url)))
+    return MemoryConfig(
+        enable,
+        enable_consolidation,
+        consolidation_threshold_tokens,
+        consolidation_max_output_tokens,
+        consolidation_max_turn_chars,
+        consolidation_max_turns,
+        consolidation_max_failures,
+        enable_memory_tools,
+        max_injected_lines,
+        max_injected_chars,
+        enable_tool_clearing,
+        tool_clearing_keep_recent,
+        tool_clearing_threshold_chars,
+        enable_embeddings,
+        prov,
+        emb_model,
+        emb_key,
+        emb_url,
+        async_consolidation,
+    )
 end
 
 """
@@ -502,7 +561,7 @@ function Agent(
     llm_parallel_tool_calls::Union{Nothing,Bool} = nothing,
     llm_max_output_tokens::Union{Nothing,Integer} = nothing,
     llm_tool_choice = nothing,
-    max_context_tokens::Int = 8_000,
+    max_context_tokens::Int = 64_000,
     max_tool_iterations::Int = 10,
     max_tool_output_chars::Int = 8_000,
     allowed_tools::Union{Nothing,AbstractVector{<:AbstractString}} = nothing,

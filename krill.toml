@@ -50,10 +50,24 @@ allow_from = ["*"]              # Discord user snowflakes, or "*" for everyone
 [llm]
 workspace                     = "context"
 data_dir                      = "$KRILL_DATA_DIR"
+max_context_tokens            = 64000
 builtin_restrict_to_workspace = false
 stream                        = true
 stream_edit_interval_s        = 0.7
 stream_show_tool_progress     = true
+
+[memory]
+enable_memory_tools           = true        # memory_search/get/write + sessions_search/read (pure-Julia BM25)
+max_injected_lines            = 200         # cap always-injected MEMORY.md so it acts as a compact index
+max_injected_chars            = 12000
+enable_compaction             = true        # persisted rolling compaction when turns exceed max_context_tokens
+enable_tool_clearing          = true        # clear bulky older tool outputs during multi-step tool loops
+tool_clearing_keep_recent     = 2
+tool_clearing_threshold_chars = 1500
+async_consolidation           = true        # run background "dreaming" consolidation without blocking replies
+enable_embeddings             = false       # optional hybrid RRF embeddings ("openai" or "gemini")
+# embedding_provider          = "openai"
+# embedding_model             = "text-embedding-3-small"
 
 [multimodal]
 enable_media_download         = true

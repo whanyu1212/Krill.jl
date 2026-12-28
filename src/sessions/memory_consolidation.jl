@@ -15,17 +15,12 @@ export MemoryConsolidatorConfig,
     make_memory_consolidator
 
 const CONSOLIDATION_INSTRUCTIONS = """
-You maintain durable conversation memory for an assistant.
-Rewrite MEMORY.md using:
-- stable user profile and preferences
-- ongoing goals/tasks and constraints
-- important project/context facts
-- unresolved follow-ups
-
-Rules:
-- Keep it concise and factual.
-- Prefer durable facts over one-off chatter.
-- Do not include secrets unless explicitly requested to remember.
+You maintain durable conversation memory (MEMORY.md) for a persistent assistant.
+Review the new raw transcript turns against the existing MEMORY.md and rewrite MEMORY.md:
+- Verify existing facts against the new turns: correct stale or contradicted entries and date updates (YYYY-MM-DD).
+- Capture stable user profile, preferences, recurring workflows, ongoing goals/constraints, and important project/context facts.
+- Keep MEMORY.md compact (under ~150 lines) as a high-signal index of durable facts; drop transient one-off task chatter.
+- Do not include secrets or credentials unless explicitly requested to remember.
 - Output only the updated MEMORY.md content in Markdown.
 """
 
@@ -165,7 +160,8 @@ end
 
 Consolidate unconsolidated session turns into `MEMORY.md` when their estimated
 token count exceeds the configured threshold. Appends raw archived turns into
-`HISTORY.md` and advances `last_consolidated` state.
+`HISTORY.md` and advances `last_consolidated` state while preserving any
+persisted compaction checkpoint.
 
 At most `config.max_consolidation_turns` turns are processed per call; remaining
 turns are left for the next invocation.
@@ -210,7 +206,11 @@ function consolidate_session_memory!(
             turns,
         )
         new_last = _raw_dump_fallback!(memory_store, session_key, turns, start_index)
-        save_memory_state!(memory_store, session_key, MemoryState(new_last, 0))
+        save_memory_state!(
+            memory_store,
+            session_key,
+            MemoryState(new_last, 0, state.compaction_summary, state.compacted_up_to),
+        )
         return (
             consolidated = true,
             reason = :fallback_raw_dump,
@@ -244,7 +244,11 @@ function consolidate_session_memory!(
         end
     catch err
         new_failures = failures + 1
-        save_memory_state!(memory_store, session_key, MemoryState(last, new_failures))
+        save_memory_state!(
+            memory_store,
+            session_key,
+            MemoryState(last, new_failures, state.compaction_summary, state.compacted_up_to),
+        )
         mce = MemoryConsolidationError(session_key, sprint(showerror, err), new_failures)
         @warn "memory consolidation LLM call failed" session_key=session_key failures=new_failures max_failures=config.max_failures exception=(
             err,
@@ -263,7 +267,13 @@ function consolidate_session_memory!(
     append_history!(memory_store, session_key, _render_archive_block(turns, start_index))
 
     new_last = start_index + length(turns) - 1
-    save_memory_state!(memory_store, session_key, MemoryState(new_last, 0))
+    # Re-load latest compaction fields in case they updated while the LLM call ran
+    latest = load_memory_state(memory_store, session_key)
+    save_memory_state!(
+        memory_store,
+        session_key,
+        MemoryState(new_last, 0, latest.compaction_summary, latest.compacted_up_to),
+    )
 
     return (
         consolidated = true,
@@ -275,9 +285,11 @@ function consolidate_session_memory!(
 end
 
 """
-    make_memory_consolidator(provider, memory_store; kwargs...) -> Function
+    make_memory_consolidator(provider, memory_store; async=false, kwargs...) -> Function
 
 Create an `after_process(msg, history)` hook for `run_session_loop!`.
+When `async=true`, runs consolidation ("dreaming") in a background task with
+a per-session in-flight guard so live chat replies are never delayed.
 """
 function make_memory_consolidator(
     provider::AbstractLLMProvider,
@@ -287,6 +299,7 @@ function make_memory_consolidator(
     max_input_turn_chars::Int = 2_000,
     max_consolidation_turns::Int = 50,
     max_failures::Int = 3,
+    async::Bool = false,
 )
     config = MemoryConsolidatorConfig(;
         unconsolidated_token_threshold = unconsolidated_token_threshold,
@@ -295,17 +308,50 @@ function make_memory_consolidator(
         max_consolidation_turns = max_consolidation_turns,
         max_failures = max_failures,
     )
+    in_flight = Set{String}()
+    in_flight_lock = ReentrantLock()
 
-    return function (msg::InboundMessage, history::Vector{TurnRecord})
+    function _run_consolidation(session_key::String, history_snapshot::Vector{TurnRecord})
         result = consolidate_session_memory!(
             provider,
             memory_store,
-            msg.session_key,
-            history;
+            session_key,
+            history_snapshot;
             config = config,
         )
         if result.consolidated
-            @info "session memory consolidated" session_key=msg.session_key reason=result.reason token_estimate=result.token_estimate consolidated_turns=result.consolidated_turns last_consolidated=result.last_consolidated
+            @info "session memory consolidated" session_key=session_key reason=result.reason token_estimate=result.token_estimate consolidated_turns=result.consolidated_turns last_consolidated=result.last_consolidated
+        end
+        return nothing
+    end
+
+    return function (msg::InboundMessage, history::Vector{TurnRecord})
+        sk = String(msg.session_key)
+        if !async
+            return _run_consolidation(sk, history)
+        end
+
+        acquired = lock(in_flight_lock) do
+            if sk in in_flight
+                false
+            else
+                push!(in_flight, sk)
+                true
+            end
+        end
+        acquired || return nothing
+
+        history_copy = copy(history)
+        @async begin
+            try
+                _run_consolidation(sk, history_copy)
+            catch e
+                @warn "async memory dreaming failed" session_key=sk exception=(e, catch_backtrace())
+            finally
+                lock(in_flight_lock) do
+                    delete!(in_flight, sk)
+                end
+            end
         end
         return nothing
     end

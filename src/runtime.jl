@@ -15,6 +15,8 @@ using ..Sessions: SessionStore
 using ..SessionConsumer: run_session_loop!, echo_processor, SessionCancelScope, is_cancelled, clear_cancel!
 using ..Memory: MemoryStore
 using ..GlobalMemory: GlobalMemoryStore, load_global_memory
+using ..MemorySearch: make_cached_embedder
+using ..MemoryTools: register_memory_tools!
 using ..Tools: ToolRegistry, ToolDef, register_tool!, get_tool
 using ..Skills: SkillDef, discover_skills, skills_summary, load_always_skills, register_read_skill_tool!
 using ..PromptContext: DEFAULT_BOOTSTRAP_DOCS, load_bootstrap_docs, make_prompt_builder
@@ -123,7 +125,7 @@ function RuntimeState(
     llm_memory_consolidation_max_turns::Int = 50,
     llm_memory_consolidation_max_failures::Int = 3,
     system_prompt::Union{Nothing,AbstractString,Function} = "You are a helpful assistant.",
-    max_context_tokens::Int = 8_000,
+    max_context_tokens::Int = 64_000,
     llm_reasoning = nothing,
     llm_tools = nothing,
     llm_tool_registry = nothing,
@@ -581,18 +583,78 @@ function RuntimeState(
         throw(ArgumentError("Unsupported llm_provider type: $(typeof(provider))"))
     end
 
-    tools_for_processor = agent.llm_tools
-    tools_for_processor = _merge_tool_items(tools_for_processor, Any[builtin_tool_defs...])
-    tools_for_processor = _merge_tool_items(tools_for_processor, Any[builtin_skill_defs...])
-    tools_for_processor = _merge_tool_items(tools_for_processor, Any[cron_tool_defs...])
-    tools_for_processor = _merge_tool_items(tools_for_processor, Any[spawn_tool_defs...])
-    tools_for_processor = _merge_tool_items(tools_for_processor, Any[mcp_tool_defs...])
-    tools_for_processor = _merge_tool_items(tools_for_processor, Any[clawhub_tool_defs...])
     memory_store_for_processor = if agent.memory.enable
         agent.memory_store === nothing ? MemoryStore(; workspace = data_dir) : agent.memory_store
     else
         nothing
     end
+    resolved_global_memory_store = if agent.memory.enable
+        global_memory_store === nothing ? GlobalMemoryStore(; data_dir = data_dir) : global_memory_store
+    else
+        global_memory_store
+    end
+
+    # Ensure session store exists before registering recall tools so sessions_search/read
+    # always inspect the same store that run_session_loop! persists to.
+    if store === nothing && consumer === nothing
+        store = SessionStore(; workspace = data_dir)
+    end
+
+    memory_tool_defs = ToolDef[]
+    if agent.memory.enable && agent.memory.enable_memory_tools
+        resolved_tool_registry === nothing && (resolved_tool_registry = ToolRegistry())
+        embed_fn = nothing
+        if agent.memory.enable_embeddings
+            emb_prov = agent.memory.embedding_provider
+            emb_key = if agent.memory.embedding_api_key !== nothing
+                agent.memory.embedding_api_key
+            elseif emb_prov == "gemini"
+                if provider isa GeminiProvider && !isempty(strip(provider.api_key))
+                    provider.api_key
+                else
+                    k = strip(get(ENV, "GEMINI_API_KEY", ""))
+                    isempty(k) ? nothing : k
+                end
+            else
+                if provider isa OpenAIProvider && !isempty(strip(provider.api_key))
+                    provider.api_key
+                else
+                    k = strip(get(ENV, "OPENAI_API_KEY", ""))
+                    isempty(k) ? nothing : k
+                end
+            end
+            if emb_key !== nothing
+                model_slug = replace(something(agent.memory.embedding_model, "default"), r"[^A-Za-z0-9_\-]" => "_")
+                cache_path = joinpath(data_dir, "memory_embeddings", "$(emb_prov)_$(model_slug).json")
+                embed_fn = make_cached_embedder(;
+                    cache_path = cache_path,
+                    provider = emb_prov,
+                    api_key = emb_key,
+                    model = agent.memory.embedding_model,
+                    base_url = agent.memory.embedding_base_url,
+                )
+            else
+                @warn "memory.enable_embeddings is true but no API key was found for provider \"$(emb_prov)\"; using BM25 lexical search only"
+            end
+        end
+        memory_tool_defs = register_memory_tools!(
+            resolved_tool_registry;
+            memory_store = memory_store_for_processor,
+            session_store = store,
+            global_memory_store = resolved_global_memory_store,
+            embed_fn = embed_fn,
+            replace = false,
+        )
+    end
+
+    tools_for_processor = agent.llm_tools
+    tools_for_processor = _merge_tool_items(tools_for_processor, Any[builtin_tool_defs...])
+    tools_for_processor = _merge_tool_items(tools_for_processor, Any[memory_tool_defs...])
+    tools_for_processor = _merge_tool_items(tools_for_processor, Any[builtin_skill_defs...])
+    tools_for_processor = _merge_tool_items(tools_for_processor, Any[cron_tool_defs...])
+    tools_for_processor = _merge_tool_items(tools_for_processor, Any[spawn_tool_defs...])
+    tools_for_processor = _merge_tool_items(tools_for_processor, Any[mcp_tool_defs...])
+    tools_for_processor = _merge_tool_items(tools_for_processor, Any[clawhub_tool_defs...])
 
     skills_summary_text = skills_summary(discovered_skills)
     always_skills_text = load_always_skills(discovered_skills)
@@ -609,6 +671,7 @@ function RuntimeState(
             skills_summary_text = skills_summary_text,
             always_skills_text = always_skills_text,
             include_runtime_metadata = agent.prompt_context.include_runtime_metadata,
+            include_memory_guidance = !isempty(memory_tool_defs),
         )
     else
         system_prompt_for_processor = _append_prompt_suffix(
@@ -713,8 +776,10 @@ function RuntimeState(
             system_prompt = system_prompt_for_processor,
             instructions_builder = instructions_builder,
             memory_store = memory_store_for_processor,
-            global_memory_store = global_memory_store,
+            global_memory_store = resolved_global_memory_store,
             max_context_tokens = agent.max_context_tokens,
+            max_injected_memory_lines = agent.memory.max_injected_lines,
+            max_injected_memory_chars = agent.memory.max_injected_chars,
             reasoning = agent.llm_reasoning,
             tools = tools_for_processor,
             tool_registry = resolved_tool_registry,
@@ -729,6 +794,9 @@ function RuntimeState(
             stream_message_id = stream_msg_id_cb,
             max_tool_iterations = agent.max_tool_iterations,
             max_tool_output_chars = agent.max_tool_output_chars,
+            enable_tool_clearing = agent.memory.enable_tool_clearing,
+            tool_clearing_keep_recent = agent.memory.tool_clearing_keep_recent,
+            tool_clearing_threshold_chars = agent.memory.tool_clearing_threshold_chars,
             allowed_tools = agent.allowed_tools,
             enable_history_summarization = agent.enable_history_summarization,
             history_summarization_max_chars = agent.history_summarization_max_chars,
@@ -875,6 +943,7 @@ function RuntimeState(
                 max_input_turn_chars = agent.memory.consolidation_max_turn_chars,
                 max_consolidation_turns = agent.memory.consolidation_max_turns,
                 max_failures = agent.memory.consolidation_max_failures,
+                async = agent.memory.async_consolidation,
             )
         end
     catch _
@@ -936,8 +1005,8 @@ function RuntimeState(
                 before_process = before_process,
                 after_process = after_process,
                 cancel_scope = cancel_scope,
-                global_memory_store = global_memory_store,
-                global_memory_provider = global_memory_store !== nothing ? provider : nothing,
+                global_memory_store = resolved_global_memory_store,
+                global_memory_provider = resolved_global_memory_store !== nothing ? provider : nothing,
             )
     end
 
