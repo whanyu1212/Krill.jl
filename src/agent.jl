@@ -9,7 +9,7 @@ using ..PromptContext: DEFAULT_BOOTSTRAP_DOCS
 export RetryConfig, AgentHooks, Agent,
     MemoryConfig, BuiltinToolsConfig, SkillsConfig,
     ClaudeCodeConfig, CodexConfig, PromptContextConfig, SubagentConfig,
-    ClawHubConfig
+    ClawHubConfig, StreamingConfig
 
 # ---------------------------------------------------------------------------
 # RetryConfig
@@ -310,6 +310,29 @@ function ClawHubConfig(;
     )
 end
 
+"""
+    StreamingConfig(; enable=false, edit_interval_s=0.7, show_tool_progress=true, cursor="▌")
+
+Configuration for live streaming replies and in-place tool-progress updates on
+channels that support message editing (Telegram and Discord).
+"""
+struct StreamingConfig
+    enable::Bool
+    edit_interval_s::Float64
+    show_tool_progress::Bool
+    cursor::String
+end
+
+function StreamingConfig(;
+    enable::Bool = false,
+    edit_interval_s::Real = 0.7,
+    show_tool_progress::Bool = true,
+    cursor::AbstractString = "▌",
+)
+    edit_interval_s < 0 && throw(ArgumentError("edit_interval_s must be >= 0"))
+    return StreamingConfig(enable, Float64(edit_interval_s), show_tool_progress, String(cursor))
+end
+
 # ---------------------------------------------------------------------------
 # Agent
 # ---------------------------------------------------------------------------
@@ -385,6 +408,8 @@ struct Agent
     subagents::SubagentConfig
     # ClawHub
     clawhub::ClawHubConfig
+    # Streaming & live tool progress
+    streaming::StreamingConfig
     # History summarization
     enable_history_summarization::Bool
     history_summarization_max_chars::Int
@@ -482,6 +507,8 @@ function Agent(
     clawhub_min_stars::Int = 0,
     clawhub_blocked_slugs::AbstractVector = String[],
     clawhub_blocked_authors::AbstractVector = String[],
+    # Streaming — grouped config (syncs with llm_stream when omitted)
+    streaming::Union{StreamingConfig,Nothing} = nothing,
     # History summarization
     enable_history_summarization::Bool = false,
     history_summarization_max_chars::Int = 2_000,
@@ -576,6 +603,9 @@ function Agent(
             blocked_authors = clawhub_blocked_authors,
         )
 
+    st = streaming !== nothing ? streaming : StreamingConfig(enable = llm_stream)
+    resolved_stream = llm_stream || st.enable
+
     return Agent(
         provider,
         resolved_system_prompt,
@@ -588,7 +618,7 @@ function Agent(
         llm_tools,
         llm_include,
         llm_reasoning,
-        llm_stream,
+        resolved_stream,
         llm_parallel_tool_calls,
         llm_max_output_tokens,
         llm_tool_choice,
@@ -604,6 +634,7 @@ function Agent(
         cx,
         sa,
         ch,
+        st,
         enable_history_summarization,
         history_summarization_max_chars,
         enable_google_workspace,

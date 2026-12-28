@@ -45,6 +45,9 @@ include("agent.jl")
 # ─── Channels ────────────────────────────────────────────────────
 include("channels/channels.jl")
 
+# ─── Live streaming & tool progress ──────────────────────────────
+include("streaming.jl")
+
 # ─── Runtime ─────────────────────────────────────────────────────
 include("runtime.jl")
 
@@ -74,6 +77,7 @@ using .Dedup: BoundedDedup, seen!, has_seen
 using .ChannelInterface: AbstractChannel, ChannelState,
     channel_name, make_sender, normalize,
     start_channel!, stop_channel!, send_typing, send_direct,
+    edit_direct, supports_editing, extract_message_id,
     register_channel!, make_inbound_handler
 
 using .Sessions: SessionStore, TurnRecord,
@@ -147,15 +151,20 @@ using .DurableQueue: DurableQueueState,
 using .AgentModule: RetryConfig, AgentHooks, Agent,
     MemoryConfig, BuiltinToolsConfig, SkillsConfig,
     ClaudeCodeConfig, CodexConfig, PromptContextConfig, SubagentConfig,
-    ClawHubConfig
+    ClawHubConfig, StreamingConfig
 
 using .Channels: Telegram, TelegramClient, TelegramAPIError,
     TelegramChannel, TelegramWebhookChannel,
-    get_updates, send_message, run_polling,
+    get_updates, send_message, edit_message, run_polling,
     send_chat_action, set_webhook, delete_webhook,
     normalize_update, make_telegram_sender,
     Discord, DiscordClient, DiscordAPIError, DiscordChannel,
-    discord_send_message, discord_trigger_typing
+    discord_send_message, discord_edit_message, discord_trigger_typing
+
+using .Streaming: LiveTurnStream,
+    format_tool_args_summary, render_stream_preview,
+    on_tool_start!, on_tool_done!, on_text_delta!,
+    flush_stream!, stream_message_id
 
 using .RuntimeModule: RuntimeState, start!, shutdown!, status
 
@@ -173,7 +182,7 @@ export # ─── Submodules ───
     Sessions, Memory, GlobalMemory, Echo, SessionConsumer, Tools, Skills,
     PromptContext, BuiltinTools, MCP, ClawHub, LLM, MemoryConsolidation,
     Cron, Subagent, AgentModule, DurableQueue,
-    Channels, Telegram, Discord,
+    Channels, Telegram, Discord, Streaming,
     RuntimeModule, Config,
 
     # ─── Message types ───
@@ -194,6 +203,7 @@ export # ─── Submodules ───
     AbstractChannel, ChannelState,
     channel_name, make_sender, normalize,
     start_channel!, stop_channel!, send_typing, send_direct,
+    edit_direct, supports_editing, extract_message_id,
     register_channel!, make_inbound_handler,
     ChannelManagerState, DispatchEvent,
     register_sender!, start_dispatch!, stop_dispatch!,
@@ -279,18 +289,24 @@ export # ─── Submodules ───
     RetryConfig, AgentHooks, Agent,
     MemoryConfig, BuiltinToolsConfig, SkillsConfig,
     ClaudeCodeConfig, CodexConfig, PromptContextConfig, SubagentConfig,
-    ClawHubConfig,
+    ClawHubConfig, StreamingConfig,
 
     # ─── Channels (Telegram) ───
     TelegramClient, TelegramAPIError,
     TelegramChannel, TelegramWebhookChannel,
-    get_updates, send_message, send_chat_action,
+    get_updates, send_message, edit_message, send_chat_action,
     set_webhook, delete_webhook, run_polling,
     normalize_update, make_telegram_sender,
 
     # ─── Channels (Discord) ───
     DiscordClient, DiscordAPIError, DiscordChannel,
-    discord_send_message, discord_trigger_typing,
+    discord_send_message, discord_edit_message, discord_trigger_typing,
+
+    # ─── Streaming ───
+    LiveTurnStream,
+    format_tool_args_summary, render_stream_preview,
+    on_tool_start!, on_tool_done!, on_text_delta!,
+    flush_stream!, stream_message_id,
 
     # ─── Runtime ───
     RuntimeState, start!, shutdown!, status,

@@ -11,12 +11,14 @@ using ...Dedup: BoundedDedup
 using ...ChannelInterface: AbstractChannel, make_inbound_handler
 import ...ChannelInterface:
     channel_name, make_sender, normalize,
-    start_channel!, stop_channel!, send_typing, send_direct, is_allowed
+    start_channel!, stop_channel!, send_typing, send_direct,
+    edit_direct, supports_editing, extract_message_id, is_allowed
 
 export DiscordClient,
     DiscordAPIError,
     DiscordChannel,
     discord_send_message,
+    discord_edit_message,
     discord_trigger_typing
 
 # ---------------------------------------------------------------------------
@@ -68,7 +70,15 @@ function _api_call(
     headers = _api_headers(client)
     body = payload === nothing ? UInt8[] : Vector{UInt8}(JSON3.write(payload))
 
-    response = client.request(method, url, headers, body)
+    response = try
+        client.request(method, url, headers, body)
+    catch e
+        if e isa HTTP.Exceptions.StatusError && e.response isa HTTP.Response
+            e.response
+        else
+            rethrow()
+        end
+    end
 
     if response.status < 200 || response.status >= 300
         description = try
@@ -101,6 +111,21 @@ function discord_send_message(
 )
     payload = Dict{String,Any}("content" => String(content))
     return _api_call(client, "POST", "/channels/$(channel_id)/messages"; payload = payload)
+end
+
+"""
+    discord_edit_message(client, channel_id, message_id, content) -> Any
+
+Edit an existing message in a Discord channel via `PATCH /channels/{channel_id}/messages/{message_id}`.
+"""
+function discord_edit_message(
+    client::DiscordClient,
+    channel_id::AbstractString,
+    message_id::AbstractString,
+    content::AbstractString,
+)
+    payload = Dict{String,Any}("content" => String(content))
+    return _api_call(client, "PATCH", "/channels/$(channel_id)/messages/$(message_id)"; payload = payload)
 end
 
 """
@@ -595,31 +620,49 @@ function make_discord_sender(client::DiscordClient)
         text = _markdown_to_discord(text)
 
         # Discord has a 2000 char limit per message
-        if length(text) > 2000
-            # Split into chunks
-            chunks = _split_message(text, 2000)
-            for chunk in chunks
-                discord_send_message(client, msg.chat_id, chunk)
+        chunks = length(text) > 2000 ? _split_message(text, 2000) : String[text]
+        streamed_id = get(msg.metadata, "streamed_message_id", nothing)
+
+        first_res = nothing
+        if streamed_id !== nothing && !isempty(strip(string(streamed_id)))
+            first_res = try
+                discord_edit_message(client, msg.chat_id, string(streamed_id), chunks[1])
+            catch err
+                @warn "discord streamed message final edit failed; sending new message" channel_id=msg.chat_id streamed_message_id=streamed_id error=sprint(
+                    showerror,
+                    err,
+                )
+                discord_send_message(client, msg.chat_id, chunks[1])
             end
         else
-            discord_send_message(client, msg.chat_id, text)
+            first_res = discord_send_message(client, msg.chat_id, chunks[1])
         end
+
+        for idx in 2:length(chunks)
+            discord_send_message(client, msg.chat_id, chunks[idx])
+        end
+        return first_res
     end
 end
 
 function _split_message(text::AbstractString, max_len::Int)
+    s = String(text)
+    length(s) <= max_len && return String[s]
     chunks = String[]
-    remaining = String(text)
-    while length(remaining) > max_len
-        # Try to split at a newline
-        split_idx = findlast('\n', @view remaining[1:max_len])
-        if split_idx === nothing || split_idx < max_len ÷ 2
-            split_idx = max_len
+    chars = collect(s)
+    pos = 1
+    n = length(chars)
+    while pos <= n
+        last_idx = min(n, pos + max_len - 1)
+        if last_idx < n
+            nl = findlast(==('\n'), @view chars[pos:last_idx])
+            if nl !== nothing && nl >= max_len ÷ 2
+                last_idx = pos + nl - 1
+            end
         end
-        push!(chunks, remaining[1:split_idx])
-        remaining = remaining[(split_idx + 1):end]
+        push!(chunks, String(chars[pos:last_idx]))
+        pos = last_idx + 1
     end
-    isempty(remaining) || push!(chunks, remaining)
     return chunks
 end
 
@@ -682,6 +725,24 @@ end
 
 function send_direct(ch::DiscordChannel, chat_id, text::AbstractString; kwargs...)
     return discord_send_message(ch.client, string(chat_id), String(text))
+end
+
+supports_editing(::DiscordChannel) = true
+
+function extract_message_id(::DiscordChannel, send_result)
+    send_result === nothing && return nothing
+    if send_result isa AbstractDict
+        if haskey(send_result, :id) && send_result[:id] !== nothing
+            return string(send_result[:id])
+        elseif haskey(send_result, "id") && send_result["id"] !== nothing
+            return string(send_result["id"])
+        end
+    end
+    return nothing
+end
+
+function edit_direct(ch::DiscordChannel, chat_id, message_id, text::AbstractString; kwargs...)
+    return discord_edit_message(ch.client, string(chat_id), string(message_id), String(text))
 end
 
 function start_channel!(

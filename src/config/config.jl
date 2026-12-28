@@ -9,7 +9,7 @@ using ..MCP: MCPServer, _normalize_transport
 using ..AgentModule: Agent, AgentHooks,
     MemoryConfig, BuiltinToolsConfig, SkillsConfig,
     ClaudeCodeConfig, CodexConfig, PromptContextConfig, SubagentConfig,
-    ClawHubConfig
+    ClawHubConfig, StreamingConfig
 using ..Channels.Telegram: TelegramChannel
 using ..Channels.Discord: DiscordChannel
 using ..RuntimeModule: RuntimeState, start!, shutdown!
@@ -290,6 +290,11 @@ function start_agent!(config::KrillConfig;
                 blocked_authors = String.(get(ch_cfg, "blocked_authors", String[])),
             )
         end,
+        streaming = StreamingConfig(
+            enable = Bool(get_cfg(config.raw, "llm", "stream"; default = true)),
+            edit_interval_s = Float64(get_cfg(config.raw, "llm", "stream_edit_interval_s"; default = 0.7)),
+            show_tool_progress = Bool(get_cfg(config.raw, "llm", "stream_show_tool_progress"; default = true)),
+        ),
         # Flat flags
         enable_history_summarization = get(tc, "history_summarization", false),
         enable_cron = get(tc, "cron", true),

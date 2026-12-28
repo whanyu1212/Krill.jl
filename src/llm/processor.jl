@@ -88,6 +88,9 @@ function make_llm_processor(
     max_tool_iterations::Int = 10,
     max_tool_output_chars::Int = 8_000,
     tool_progress::Union{Nothing,Function} = nothing,
+    tool_result_progress::Union{Nothing,Function} = nothing,
+    on_delta::Union{Nothing,Function} = nothing,
+    stream_message_id::Union{Nothing,Function} = nothing,
     stop_check::Union{Nothing,Function} = nothing,
     allowed_tools::Union{Nothing,AbstractVector{<:AbstractString}} = nothing,
     enable_history_summarization::Bool = false,
@@ -171,6 +174,16 @@ function make_llm_processor(
         else
             (tool_name, arguments) -> tool_progress(msg, tool_name, arguments)
         end
+        resolved_tool_result_progress = if tool_result_progress === nothing
+            nothing
+        else
+            (tool_name, ok, duration_ms) -> tool_result_progress(msg, tool_name, ok, duration_ms)
+        end
+        resolved_on_delta = if on_delta === nothing
+            nothing
+        else
+            delta -> on_delta(msg, delta)
+        end
 
         routing_ctx = (channel = msg.channel, session_key = msg.session_key, chat_id = msg.chat_id)
         response, tool_events = task_local_storage(:_krill_tool_routing_context, routing_ctx) do
@@ -190,6 +203,8 @@ function make_llm_processor(
                 metadata = metadata,
                 tool_registry = resolved_registry,
                 tool_progress = resolved_tool_progress,
+                tool_result_progress = resolved_tool_result_progress,
+                on_delta = resolved_on_delta,
                 stop_check = if stop_check === nothing
                     nothing
                 else
@@ -207,6 +222,12 @@ function make_llm_processor(
         usage = response.usage === nothing ? nothing : _usage_dict(response.usage)
         out_metadata = Dict{String,Any}()
         isempty(tool_events) || (out_metadata["tool_events"] = tool_events)
+        if stream_message_id !== nothing
+            sid = _safe_call(stream_message_id, "stream_message_id callback", nothing, msg)
+            if sid !== nothing && !isempty(String(sid))
+                out_metadata["streamed_message_id"] = String(sid)
+            end
+        end
         return (
             text = response.text,
             format = :markdown,
