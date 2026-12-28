@@ -34,6 +34,8 @@ include("llm/llm.jl")
 # ─── Memory consolidation + global memory (depend on LLM + Sessions) ───
 include("sessions/memory_consolidation.jl")
 include("sessions/global_memory.jl")
+include("sessions/memory_search.jl")
+include("tools/memory_tools.jl")
 include("sessions/consumer.jl")
 
 # ─── Subagents (depends on LLM + Tools) ─────────────────────────
@@ -83,17 +85,30 @@ using .ChannelInterface: AbstractChannel, ChannelState,
 
 using .Sessions: SessionStore, TurnRecord,
     get_session_lock!, load_history, append_turn!, save_history,
-    session_dir, sanitize_session_key
+    list_sessions, session_dir, sanitize_session_key
 
-using .Memory: MemoryStore, MemoryState,
+using .Memory: MemoryStore, MemoryState, get_memory_lock!,
     memory_dir, memory_path, history_path, memory_state_path,
-    load_memory, save_memory!, append_history!,
-    load_memory_state, save_memory_state!
+    memory_topics_dir, memory_topic_path, sanitize_topic_slug, list_memory_topics,
+    load_memory, save_memory!, load_memory_topic, save_memory_topic!,
+    append_memory_note!, append_history!,
+    load_memory_state, save_memory_state!, update_memory_state!, bound_memory_for_prompt
 
 using .GlobalMemory:
     GlobalMemoryStore,
-    global_memory_path, load_global_memory, save_global_memory!,
+    global_memory_path, global_memory_topics_dir, global_memory_topic_path,
+    list_global_topics, load_global_memory, save_global_memory!,
+    load_global_topic, save_global_topic!, append_global_note!,
     consolidate_global_memory!
+
+using .MemorySearch:
+    BM25Document, BM25Index, SearchResult,
+    tokenize_text, add_document!, bm25_index, bm25_search,
+    cosine_similarity, rrf_fuse, chunk_markdown,
+    compute_embeddings, make_cached_embedder,
+    search_sessions, read_session_window, search_memory
+
+using .MemoryTools: register_memory_tools!
 
 using .Echo: run_echo_loop!
 
@@ -112,7 +127,7 @@ using .Skills: SkillDef,
     parse_skill_frontmatter
 
 using .PromptContext: BootstrapDoc, DEFAULT_BOOTSTRAP_DOCS,
-    RUNTIME_CONTEXT_MARKER, TOOL_OUTPUT_SAFETY_NOTICE,
+    RUNTIME_CONTEXT_MARKER, TOOL_OUTPUT_SAFETY_NOTICE, MEMORY_GUIDANCE_NOTICE,
     load_bootstrap_docs, render_runtime_metadata,
     compose_instructions, make_prompt_builder
 
@@ -131,7 +146,7 @@ using .LLM: AbstractLLMProvider,
     OpenAICompatProvider, CodexProvider,
     default_codex_auth_path, load_codex_auth,
     OpenAIAPIError, LLMToolCall, LLMUsage, LLMResponse,
-    build_context, chat_completion, transcribe_audio, make_llm_processor
+    build_context, clear_old_tool_results!, chat_completion, transcribe_audio, make_llm_processor
 
 using .MemoryConsolidation: MemoryConsolidatorConfig,
     estimate_turn_tokens, estimate_turns_tokens,
@@ -182,7 +197,8 @@ using .Config: KrillConfig, load_config, start_agent!,
 
 export # ─── Submodules ───
     Types, MessageHub, ChannelManager, Dedup, ChannelInterface,
-    Sessions, Memory, GlobalMemory, Echo, SessionConsumer, Tools, Skills,
+    Sessions, Memory, GlobalMemory, MemorySearch, MemoryTools,
+    Echo, SessionConsumer, Tools, Skills,
     PromptContext, BuiltinTools, MCP, ClawHub, LLM, MemoryConsolidation,
     Cron, Subagent, AgentModule, DurableQueue,
     Channels, Telegram, Discord, Streaming,
@@ -219,14 +235,24 @@ export # ─── Submodules ───
     # ─── Sessions & memory ───
     SessionStore, TurnRecord,
     get_session_lock!, load_history, append_turn!, save_history,
-    session_dir, sanitize_session_key,
-    MemoryStore, MemoryState,
+    list_sessions, session_dir, sanitize_session_key,
+    MemoryStore, MemoryState, get_memory_lock!,
     memory_dir, memory_path, history_path, memory_state_path,
-    load_memory, save_memory!, append_history!,
-    load_memory_state, save_memory_state!,
+    memory_topics_dir, memory_topic_path, sanitize_topic_slug, list_memory_topics,
+    load_memory, save_memory!, load_memory_topic, save_memory_topic!,
+    append_memory_note!, append_history!,
+    load_memory_state, save_memory_state!, update_memory_state!, bound_memory_for_prompt,
     GlobalMemoryStore,
-    global_memory_path, load_global_memory, save_global_memory!,
+    global_memory_path, global_memory_topics_dir, global_memory_topic_path,
+    list_global_topics, load_global_memory, save_global_memory!,
+    load_global_topic, save_global_topic!, append_global_note!,
     consolidate_global_memory!,
+    BM25Document, BM25Index, SearchResult,
+    tokenize_text, add_document!, bm25_index, bm25_search,
+    cosine_similarity, rrf_fuse, chunk_markdown,
+    compute_embeddings, make_cached_embedder,
+    search_sessions, read_session_window, search_memory,
+    register_memory_tools!,
 
     # ─── Echo & session consumer ───
     run_echo_loop!, run_session_loop!, echo_processor,
@@ -247,7 +273,7 @@ export # ─── Submodules ───
 
     # ─── Prompt context ───
     BootstrapDoc, DEFAULT_BOOTSTRAP_DOCS,
-    RUNTIME_CONTEXT_MARKER, TOOL_OUTPUT_SAFETY_NOTICE,
+    RUNTIME_CONTEXT_MARKER, TOOL_OUTPUT_SAFETY_NOTICE, MEMORY_GUIDANCE_NOTICE,
     load_bootstrap_docs, render_runtime_metadata,
     compose_instructions, make_prompt_builder,
 
@@ -266,7 +292,7 @@ export # ─── Submodules ───
     OpenAICompatProvider, CodexProvider,
     default_codex_auth_path, load_codex_auth,
     OpenAIAPIError, LLMToolCall, LLMUsage, LLMResponse,
-    build_context, chat_completion, transcribe_audio, make_llm_processor,
+    build_context, clear_old_tool_results!, chat_completion, transcribe_audio, make_llm_processor,
 
     # ─── Memory consolidation ───
     MemoryConsolidatorConfig,

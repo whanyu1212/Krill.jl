@@ -61,8 +61,9 @@ include("test_skills.jl")
 include("test_clawhub.jl")
 include("test_subagent.jl")
 
-# ─── Global memory (not in fast mode) ──────────────────────────
+# ─── Global memory & BM25 search (not in fast mode) ─────────────
 include("test_global_memory.jl")
+include("test_memory_search.jl")
 
 # ─── Code quality ─────────────────────────────────────────────
 @testset "Aqua" begin

@@ -242,17 +242,39 @@ function start_agent!(config::KrillConfig;
         )
     end
 
+    mem_cfg = get(config.raw, "memory", Dict())
+
     agent = Agent(config.provider;
         system_prompt = config.system_prompt,
         workspace = config.workspace,
         data_dir = config.data_dir,
+        max_context_tokens = Int(get_cfg(config.raw, "llm", "max_context_tokens"; default = 64_000)),
         # Provider-side tools
         llm_tools = config.llm_tools,
         llm_include = config.llm_include,
         # Grouped configs
         memory = MemoryConfig(
-            enable = get(tc, "memory", true),
-            enable_consolidation = get(tc, "memory_consolidation", true),
+            enable = Bool(get(tc, "memory", true)),
+            enable_consolidation = Bool(get(tc, "memory_consolidation", true)),
+            consolidation_threshold_tokens = Int(get(mem_cfg, "consolidation_threshold_tokens", 2_000)),
+            enable_memory_tools = Bool(get(mem_cfg, "enable_memory_tools", true)),
+            max_injected_lines = Int(get(mem_cfg, "max_injected_lines", 200)),
+            max_injected_chars = Int(get(mem_cfg, "max_injected_chars", 12_000)),
+            enable_tool_clearing = Bool(get(mem_cfg, "enable_tool_clearing", true)),
+            tool_clearing_keep_recent = Int(get(mem_cfg, "tool_clearing_keep_recent", 2)),
+            tool_clearing_threshold_chars = Int(get(mem_cfg, "tool_clearing_threshold_chars", 1_500)),
+            enable_embeddings = Bool(get(mem_cfg, "enable_embeddings", false)),
+            embedding_provider = String(get(mem_cfg, "embedding_provider", "openai")),
+            embedding_model = let m = get(mem_cfg, "embedding_model", "")
+                isempty(strip(String(m))) ? nothing : strip(String(m))
+            end,
+            embedding_api_key = let k = get(mem_cfg, "embedding_api_key", "")
+                isempty(strip(String(k))) ? nothing : strip(String(k))
+            end,
+            embedding_base_url = let u = get(mem_cfg, "embedding_base_url", "")
+                isempty(strip(String(u))) ? nothing : strip(String(u))
+            end,
+            async_consolidation = Bool(get(mem_cfg, "async_consolidation", true)),
         ),
         builtin_tools = BuiltinToolsConfig(
             enable = get(tc, "local_builtins", true),
@@ -311,7 +333,7 @@ function start_agent!(config::KrillConfig;
             )
         end,
         # Flat flags
-        enable_history_summarization = get(tc, "history_summarization", false),
+        enable_history_summarization = Bool(get(mem_cfg, "enable_compaction", get(tc, "history_summarization", true))),
         enable_cron = get(tc, "cron", true),
         enable_google_workspace = get(tc, "google_workspace", false),
         # Hooks

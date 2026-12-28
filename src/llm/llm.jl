@@ -17,7 +17,15 @@ using UUIDs
 using ..Types:
     BinaryPart, ContentPart, ErrorEnvelope, InboundMessage, TextPart, ToolCallEvent, ToolResultEvent, message_text
 using ..Sessions: TurnRecord
-using ..Memory: MemoryStore, load_memory
+using ..Memory:
+    MemoryStore,
+    MemoryState,
+    load_memory,
+    list_memory_topics,
+    load_memory_state,
+    save_memory_state!,
+    update_memory_state!,
+    bound_memory_for_prompt
 using ..Tools: ToolRegistry, ToolDef, tools_schema, dispatch_tool, register_tool!, get_tool, tool_names
 
 export AbstractLLMProvider,
@@ -33,6 +41,7 @@ export AbstractLLMProvider,
     LLMUsage,
     LLMResponse,
     build_context,
+    clear_old_tool_results!,
     chat_completion,
     transcribe_audio,
     make_llm_processor

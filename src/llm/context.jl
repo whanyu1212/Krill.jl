@@ -147,7 +147,7 @@ function _truncate_to_token_budget(text::AbstractString, max_tokens::Int)
 end
 
 """
-    build_context(system_prompt, history, current_msg; max_context_tokens=8_000, memory_text=nothing, history_summarizer=nothing)
+    build_context(system_prompt, history, current_msg; max_context_tokens=64_000, memory_text=nothing, history_summarizer=nothing)
 
 Build a Responses API `input` message array from session history and the current message.
 Budgets the full prompt instruction stack (system prompt, bootstrap docs, skills, memory)
@@ -161,7 +161,7 @@ function build_context(
     system_prompt,
     history::Vector{TurnRecord},
     current_msg::InboundMessage;
-    max_context_tokens::Int = 8_000,
+    max_context_tokens::Int = 64_000,
     memory_text::Union{Nothing,AbstractString} = nothing,
     history_summarizer::Union{Nothing,Function} = nothing,
 )

@@ -11,6 +11,7 @@ export SessionStore,
     load_history,
     append_turn!,
     save_history,
+    list_sessions,
     session_dir,
     sanitize_session_key
 
@@ -184,6 +185,23 @@ function clear_session!(store::SessionStore, session_key::AbstractString)
         # Ignore cleanup failures; callers can retry.
     end
     return nothing
+end
+
+"""
+    list_sessions(store) -> Vector{String}
+
+Return sorted names of all persisted sessions that have a `history.jsonl` file.
+"""
+function list_sessions(store::SessionStore)
+    root = joinpath(store.workspace, "sessions")
+    isdir(root) || return String[]
+    sessions = String[]
+    for entry in readdir(root)
+        path = joinpath(root, entry, "history.jsonl")
+        isfile(path) && push!(sessions, entry)
+    end
+    sort!(sessions)
+    return sessions
 end
 
 end

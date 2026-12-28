@@ -426,6 +426,99 @@ function _tool_loop_fallback_text(response::LLMResponse, max_tool_iterations::In
     return response.text
 end
 
+const _CLEARED_TOOL_PREFIX = "[Cleared older tool output"
+
+function _is_gemini_tool_response_message(m)
+    m isa AbstractDict || return false
+    get(m, "role", "") == "user" || return false
+    content = get(m, "content", nothing)
+    content isa AbstractVector || return false
+    return any(p -> p isa AbstractDict && haskey(p, "functionResponse"), content)
+end
+
+"""
+    clear_old_tool_results!(messages; keep_recent=2, threshold_chars=1_500) -> Int
+
+Anthropic-style tool-result clearing (micro-compaction) for stateless replay
+histories (Codex, Gemini, OpenAI-compatible Chat Completions). Keeps the most
+recent `keep_recent` tool-result entries verbatim and replaces older tool
+outputs exceeding `threshold_chars` with a compact stub while preserving the
+tool-call record. Returns the number of outputs cleared.
+"""
+function clear_old_tool_results!(
+    messages::Vector{Any};
+    keep_recent::Int = 2,
+    threshold_chars::Int = 1_500,
+)
+    keep_recent >= 0 || throw(ArgumentError("keep_recent must be >= 0"))
+    threshold_chars >= 0 || throw(ArgumentError("threshold_chars must be >= 0"))
+
+    # Group contiguous tool-result messages into logical tool rounds
+    rounds = Vector{Vector{Int}}()
+    in_round = false
+    for (i, m) in enumerate(messages)
+        is_tr = if m isa AbstractDict
+            get(m, "type", "") == "function_call_output" ||
+                get(m, "role", "") == "tool" ||
+                _is_gemini_tool_response_message(m)
+        else
+            false
+        end
+        if is_tr
+            if !in_round
+                push!(rounds, Int[i])
+                in_round = true
+            else
+                push!(rounds[end], i)
+            end
+        else
+            in_round = false
+        end
+    end
+
+    n_rounds = length(rounds)
+    n_rounds <= keep_recent && return 0
+
+    cleared = 0
+    cutoff = n_rounds - keep_recent
+    for r_idx in 1:cutoff
+        for msg_idx in rounds[r_idx]
+            m = messages[msg_idx]
+            if get(m, "type", "") == "function_call_output"
+                out = String(get(m, "output", ""))
+                if length(out) > threshold_chars && !startswith(out, _CLEARED_TOOL_PREFIX)
+                    m["output"] = "$(_CLEARED_TOOL_PREFIX) ($(length(out)) chars) — re-run tool if full output is needed]"
+                    cleared += 1
+                end
+            elseif get(m, "role", "") == "tool"
+                out = String(get(m, "content", ""))
+                if length(out) > threshold_chars && !startswith(out, _CLEARED_TOOL_PREFIX)
+                    m["content"] = "$(_CLEARED_TOOL_PREFIX) ($(length(out)) chars) — re-run tool if full output is needed]"
+                    cleared += 1
+                end
+            elseif _is_gemini_tool_response_message(m)
+                for part in m["content"]
+                    part isa AbstractDict || continue
+                    fr = get(part, "functionResponse", nothing)
+                    fr isa AbstractDict || continue
+                    resp = get(fr, "response", nothing)
+                    resp isa AbstractDict || continue
+                    for k in ("result", "output", "error")
+                        haskey(resp, k) || continue
+                        val = resp[k]
+                        val isa AbstractString || continue
+                        if length(val) > threshold_chars && !startswith(val, _CLEARED_TOOL_PREFIX)
+                            resp[k] = "$(_CLEARED_TOOL_PREFIX) ($(length(val)) chars) — re-run tool if full output is needed]"
+                            cleared += 1
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return cleared
+end
+
 function _chat_with_tool_loop(
     provider::AbstractLLMProvider,
     input_messages::Vector{Any};
@@ -447,6 +540,9 @@ function _chat_with_tool_loop(
     stop_check::Union{Nothing,Function} = nothing,
     max_tool_iterations::Int = 10,
     max_tool_output_chars::Int = 8_000,
+    enable_tool_clearing::Bool = true,
+    tool_clearing_keep_recent::Int = 2,
+    tool_clearing_threshold_chars::Int = 1_500,
     allowed_tools::Union{Nothing,Set{String}} = nothing,
     session_key::String = "",
     hooks = nothing,         # expected: AgentHooks or nothing
@@ -557,6 +653,16 @@ function _chat_with_tool_loop(
         if provider isa OpenAIProvider && current.response_id === nothing
             @warn "provider returned tool calls without response_id; stopping tool loop"
             return current, tool_events
+        end
+
+        # Clear bulky older tool results before replaying stateless continuation history
+        if enable_tool_clearing && _continuation_messages !== nothing
+            cleared = clear_old_tool_results!(
+                _continuation_messages;
+                keep_recent = tool_clearing_keep_recent,
+                threshold_chars = tool_clearing_threshold_chars,
+            )
+            cleared > 0 && @debug "cleared old tool results from continuation" session_key=session_key cleared=cleared
         end
 
         # Provider-specific continuation strategy
