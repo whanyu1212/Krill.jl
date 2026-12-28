@@ -17,16 +17,6 @@ function get_cfg(cfg::Dict, keys...; default = nothing)
     end
 end
 
-"""
-    make_provider(cfg::Dict) -> AbstractLLMProvider
-
-Construct an LLM provider from a parsed `krill.toml` config dict.
-Supported `[provider].name` values:
-- `"openai"` (`OpenAIProvider`, uses `api_key` or `OPENAI_API_KEY`, optional `base_url`)
-- `"gemini"` / `"google"` (`GeminiProvider`, uses `api_key` or `GEMINI_API_KEY`, optional `base_url`)
-- `"openai_compat"` / `"openai-compat"` / `"openai_compatible"` (`OpenAICompatProvider`, requires `base_url` and `model`; optional `api_key`, `headers`, `extra_body`)
-- `"codex"` / `"openai_codex"` / `"openai-codex"` (`CodexProvider`, ChatGPT OAuth subscription via `~/.codex/auth.json` or `auth_path`)
-"""
 function _normalize_provider_name(raw::AbstractString)
     n = lowercase(strip(String(raw)))
     if n == "google"
@@ -39,6 +29,16 @@ function _normalize_provider_name(raw::AbstractString)
     return n
 end
 
+"""
+    make_provider(cfg::Dict) -> AbstractLLMProvider
+
+Construct an LLM provider from a parsed `krill.toml` config dict.
+Supported `[provider].name` values:
+- `"openai"` (`OpenAIProvider`, uses `api_key` or `OPENAI_API_KEY`, optional `base_url`)
+- `"gemini"` / `"google"` (`GeminiProvider`, uses `api_key` or `GEMINI_API_KEY`, optional `base_url`)
+- `"openai_compat"` / `"openai-compat"` / `"openai_compatible"` (`OpenAICompatProvider`, requires `base_url` and `model`; optional `api_key`, `headers`, `extra_body`)
+- `"codex"` / `"openai_codex"` / `"openai-codex"` (`CodexProvider`, ChatGPT OAuth subscription via `~/.codex/auth.json` or `auth_path`)
+"""
 function make_provider(cfg::Dict)
     raw_name = get_cfg(cfg, "provider", "name"; default = "openai")
     name = _normalize_provider_name(String(raw_name))
