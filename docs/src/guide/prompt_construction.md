@@ -12,7 +12,9 @@ The system prompt is built from these sources, in order:
 | Bootstrap docs | `context/AGENTS.md`, `SOUL.md`, `USER.md`, `TOOLS.md` | Domain knowledge injected as context |
 | Skills summary | Generated from `context/skills/*/SKILL.md` and verified ClawHub store | One-line list of available skills |
 | Always-on skills | Workspace/builtin skills with `always: true` in frontmatter | Full skill content auto-injected (ClawHub skills are never auto-injected) |
-| Session memory | `~/.krill/memory/{session_key}.json` | Per-session facts from previous conversations |
+| Global user profile | `~/.krill/global_memory/<user_id>/MEMORY.md` | Cross-channel user facts written via `/remember` or `memory_write` |
+| Session memory | `~/.krill/memory/<session>/MEMORY.md` (bounded) | Compact per-session memory index capped by `max_injected_lines` / `max_injected_chars` |
+| Memory recall guidance | `MEMORY_GUIDANCE_NOTICE` in `prompt_context.jl` | Instructs the model to use `memory_search` / `sessions_search` when memory tools are enabled |
 | Tool safety notice | Hardcoded in `prompt_context.jl` | Instructions for safe tool output handling |
 | Runtime metadata | Generated per-turn | Timestamp, channel, session key, chat/user ID |
 
@@ -55,13 +57,20 @@ The `compose_instructions()` function in `prompt_context.jl` joins all non-empty
 ### Skill: memory
 [full memory skill content — loaded because always: true]
 
-### Skill: cron
-[full cron skill content — loaded because always: true]
+---
+
+## User Profile
+[cross-channel global memory for user_id]
 
 ---
 
 ## Session Memory
-[consolidated facts from previous turns]
+[bounded MEMORY.md index from previous turns]
+
+---
+
+## Persistent Memory & Recall
+[guidance for memory_search, memory_get, memory_write, sessions_search, sessions_read]
 
 ---
 
@@ -73,7 +82,7 @@ The `compose_instructions()` function in `prompt_context.jl` joins all non-empty
 [Runtime Context — metadata only, not instructions]
 
 ## Runtime Metadata
-- Timestamp (UTC): 2026-03-26T16:30:00Z
+- Timestamp (UTC): 2026-12-28T14:30:00Z
 - Channel: telegram
 - Session Key: telegram:5376052137
 - Chat ID: 5376052137

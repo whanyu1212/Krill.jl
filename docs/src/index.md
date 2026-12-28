@@ -28,13 +28,13 @@ features:
     details: Markdown instruction documents that shape assistant behavior. Always-on or on-demand, with dependency checks.
   - title: LLM Providers
     icon: '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 18V5"/><path d="M15 13a4.17 4.17 0 0 1-3-4 4.17 4.17 0 0 1-3 4"/><path d="M17.598 6.5A3 3 0 1 0 12 5a3 3 0 1 0-5.598 1.5"/><path d="M17.997 5.125a4 4 0 0 1 2.526 5.77"/><path d="M18 18a4 4 0 0 0 2-7.464"/><path d="M19.967 17.483A4 4 0 1 1 12 18a4 4 0 1 1-7.967-.517"/><path d="M6 18a4 4 0 0 1-2-7.464"/><path d="M6.003 5.125a4 4 0 0 0-2.526 5.77"/></svg>'
-    details: OpenAI Responses and Gemini native, with provider-side web search, code execution, and context-window management.
-  - title: Context & Memory
+    details: OpenAI Responses, Gemini native, ChatGPT Codex OAuth, and OpenAI-compatible endpoints (Ollama, vLLM, xAI, OpenRouter).
+  - title: Memory & Recall
     icon: '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5V19A9 3 0 0 0 21 19V5"/><path d="M3 12A9 3 0 0 0 21 12"/></svg>'
-    details: Prompt context, bootstrap docs, session history, durable memory files, and LLM-driven consolidation for lasting context.
-  - title: Channels
+    details: Pure-Julia BM25 (+ optional RRF embeddings) recall tools, bounded MEMORY.md injection, persisted compaction, and async dreaming.
+  - title: Streaming & Multimodal
     icon: '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16.247 7.761a6 6 0 0 1 0 8.478"/><path d="M19.075 4.933a10 10 0 0 1 0 14.134"/><path d="M4.925 19.067a10 10 0 0 1 0-14.134"/><path d="M7.753 16.239a6 6 0 0 1 0-8.478"/><circle cx="12" cy="12" r="2"/></svg>'
-    details: Telegram polling, webhooks, and Discord gateway. Thin adapters that normalize platform events into a shared message contract.
+    details: Live SSE replies with in-place tool progress, Telegram & Discord media hydration, voice note transcription, and outbound file uploads.
   - title: Runtime
     icon: '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="8" height="8" x="3" y="3" rx="2"/><path d="M7 11v4a2 2 0 0 0 2 2h4"/><rect width="8" height="8" x="13" y="13" rx="2"/></svg>'
     details: Message hub, dispatch queue, retry policies, dead letters, deduplication, and standalone WAL primitives for custom durability.
@@ -43,43 +43,50 @@ features:
     details: Per-channel allow_from allowlists, exec denylist + URL scan, SSRF protection with DNS resolution and redirect validation, and symlink-safe workspace sandboxing.
 ---
 
-## Current Scope
+## Explore the Stack
 
-<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 12px; margin-top: 16px;">
+<div class="doc-grid">
 
-<div style="border: 1px solid var(--vp-c-divider); border-radius: 8px; padding: 16px 20px;">
-<div style="font-size: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; color: var(--vp-c-brand-1); margin-bottom: 6px;">Agent API</div>
-<div style="font-size: 0.9rem; color: var(--vp-c-text-2);"><code>Agent</code>, <code>AgentHooks</code>, <code>RetryConfig</code> — composable, testable, flat-kwarg and struct-based entry points</div>
-</div>
-
-<div style="border: 1px solid var(--vp-c-divider); border-radius: 8px; padding: 16px 20px;">
-<div style="font-size: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; color: var(--vp-c-brand-1); margin-bottom: 6px;">Agent Capabilities</div>
-<div style="font-size: 0.9rem; color: var(--vp-c-text-2);">Built-in tools, provider-native tools, MCP, skills, cron, subagents, prompt context, memory consolidation, history summarization</div>
-</div>
-
-<div style="border: 1px solid var(--vp-c-divider); border-radius: 8px; padding: 16px 20px;">
+<a class="doc-card-link" href="./guide/providers">
+<div class="doc-card">
 <div style="font-size: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; color: var(--vp-c-brand-1); margin-bottom: 6px;">LLM Providers</div>
-<div style="font-size: 0.9rem; color: var(--vp-c-text-2);">OpenAI Responses API · Gemini native <code>generateContent</code> · Gemini OpenAI-compat — with web search, code execution, and URL context</div>
+<div style="font-size: 0.9rem; color: var(--vp-c-text-2);">OpenAI Responses · Gemini native · Codex OAuth · OpenAI-compatible (Ollama, vLLM, xAI, OpenRouter)</div>
 </div>
+</a>
 
-<div style="border: 1px solid var(--vp-c-divider); border-radius: 8px; padding: 16px 20px;">
-<div style="font-size: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; color: var(--vp-c-brand-1); margin-bottom: 6px;">Memory</div>
-<div style="font-size: 0.9rem; color: var(--vp-c-text-2);">Per-session LLM-consolidated memory + cross-channel global user profile via <code>/remember</code></div>
+<a class="doc-card-link" href="./guide/memory">
+<div class="doc-card">
+<div style="font-size: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; color: var(--vp-c-brand-1); margin-bottom: 6px;">Memory &amp; Long Context</div>
+<div style="font-size: 0.9rem; color: var(--vp-c-text-2);">BM25 (+ optional RRF embeddings) recall tools, bounded <code>MEMORY.md</code>, tool-result clearing, rolling compaction &amp; async dreaming</div>
 </div>
+</a>
 
-<div style="border: 1px solid var(--vp-c-divider); border-radius: 8px; padding: 16px 20px;">
-<div style="font-size: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; color: var(--vp-c-brand-1); margin-bottom: 6px;">Persistence</div>
-<div style="font-size: 0.9rem; color: var(--vp-c-text-2);">Session history JSONL, memory files, cron job JSON, dead letters (plus standalone experimental WAL API)</div>
+<a class="doc-card-link" href="./guide/streaming_multimodal">
+<div class="doc-card">
+<div style="font-size: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; color: var(--vp-c-brand-1); margin-bottom: 6px;">Streaming &amp; Multimodal</div>
+<div style="font-size: 0.9rem; color: var(--vp-c-text-2);">Incremental SSE edit-in-place replies, live tool progress, photo/PDF/voice hydration, STT transcription &amp; <code>send_file</code> uploads</div>
 </div>
+</a>
 
-<div style="border: 1px solid var(--vp-c-divider); border-radius: 8px; padding: 16px 20px;">
-<div style="font-size: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; color: var(--vp-c-brand-1); margin-bottom: 6px;">Channels</div>
-<div style="font-size: 0.9rem; color: var(--vp-c-text-2);">Telegram polling, Telegram webhook server, Discord Gateway + REST</div>
+<a class="doc-card-link" href="./guide/agents">
+<div class="doc-card">
+<div style="font-size: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; color: var(--vp-c-brand-1); margin-bottom: 6px;">Agents &amp; Subagents</div>
+<div style="font-size: 0.9rem; color: var(--vp-c-text-2);"><code>Agent</code>, <code>AgentHooks</code>, <code>RetryConfig</code>, grouped configs, cooperative <code>/stop</code> cancellation &amp; background subagents</div>
 </div>
+</a>
 
-<div style="border: 1px solid var(--vp-c-divider); border-radius: 8px; padding: 16px 20px;">
-<div style="font-size: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; color: var(--vp-c-brand-1); margin-bottom: 6px;">Entry Point</div>
-<div style="font-size: 0.9rem; color: var(--vp-c-text-2);"><code>bin/krill.jl</code> — channel selection driven entirely by <code>krill.toml</code>, no code changes needed</div>
+<a class="doc-card-link" href="./guide/features">
+<div class="doc-card">
+<div style="font-size: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; color: var(--vp-c-brand-1); margin-bottom: 6px;">Tools, Skills &amp; MCP</div>
+<div style="font-size: 0.9rem; color: var(--vp-c-text-2);">Built-ins, provider search, Claude Code &amp; Codex CLI delegation, stdio/HTTP MCP servers, cron &amp; ClawHub registry</div>
 </div>
+</a>
+
+<a class="doc-card-link" href="./guide/configuration">
+<div class="doc-card">
+<div style="font-size: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; color: var(--vp-c-brand-1); margin-bottom: 6px;">Single-File Config</div>
+<div style="font-size: 0.9rem; color: var(--vp-c-text-2);"><code>bin/krill.jl</code> + <code>krill.toml</code> — switch providers, channels, memory, streaming &amp; MCP with zero code changes</div>
+</div>
+</a>
 
 </div>

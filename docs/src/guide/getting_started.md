@@ -17,11 +17,15 @@ Krill can be used as a small channel client, a message-pipeline runtime, or a fu
 - **A bot token** for the channel you want to use:
   - Telegram: create a bot via [@BotFather](https://t.me/BotFather) and copy the token
   - Discord: create an application at the [Discord Developer Portal](https://discord.com/developers/applications), add a bot, and copy the token
-- **An LLM API key** — OpenAI (`OPENAI_API_KEY`) or Gemini (`GEMINI_API_KEY`). Only these two providers are supported right now; more are planned (see [Roadmap](/notes/roadmap))
+- **An LLM backend** — choose any of the four supported backends (see [LLM Providers](providers.md)):
+  - OpenAI (`OPENAI_API_KEY`)
+  - Gemini (`GEMINI_API_KEY`)
+  - ChatGPT / Codex subscription (`codex login`, no separate API key)
+  - OpenAI-compatible endpoints (xAI/Grok, OpenRouter, Ollama, vLLM, LM Studio)
 - **(Optional) Claude Code / Codex CLIs** — if you want the agent to delegate coding tasks. Authenticate before running Krill:
   ```bash
   claude auth login    # Claude Code
-  codex auth           # Codex
+  codex login          # Codex CLI / Codex OAuth provider
   ```
 
 ## 1. Clone and Install Dependencies
@@ -98,7 +102,7 @@ Set `enabled = true` under `[telegram]` or `[discord]` in `krill.toml` to enable
 
 ## 5. Run Tests
 
-Preferred full suite:
+Preferred full suite (runs balanced parallel test workers automatically):
 
 ```bash
 bash scripts/test.sh
@@ -108,6 +112,12 @@ Fast mode while iterating:
 
 ```bash
 bash scripts/test_fast.sh
+```
+
+JET static analysis:
+
+```bash
+bash scripts/test_jet.sh
 ```
 
 Focused suites are also available for major subsystems:
@@ -180,6 +190,9 @@ This is the bare minimum loop — receive, process, reply. The full `RuntimeStat
 
 ## 8. What to Read Next
 
-- Use [Configuration](configuration.md) to understand environment overrides and workspace behavior
-- Use [Features](features.md) for a capability map
-- Use [Architecture](architecture.md) for component responsibilities and data flow
+- [Configuration](configuration.md) — full `krill.toml`, environment variables, and workspace layout
+- [LLM Providers](providers.md) — OpenAI, Gemini, Codex OAuth, and OpenAI-compatible (Ollama, vLLM, xAI)
+- [Memory & Long Context](memory.md) — BM25 recall tools, bounded injection, compaction, and async dreaming
+- [Streaming & Multimodal](streaming_multimodal.md) — live SSE replies, tool progress, voice STT, and media uploads
+- [Features](features.md) — full capability map
+- [Architecture](architecture.md) — component responsibilities and data flow
