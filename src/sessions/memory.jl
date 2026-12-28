@@ -280,14 +280,18 @@ function _load_memory_state_unlocked(store::MemoryStore, session_key::AbstractSt
     isfile(path) || return MemoryState()
     try
         obj = JSON3.read(read(path, String))
-        last = max(0, Int(haskey(obj, :last_consolidated) ? obj[:last_consolidated] : 0))
-        failures = max(0, Int(haskey(obj, :consolidation_failures) ? obj[:consolidation_failures] : 0))
-        summary =
-            haskey(obj, :compaction_summary) && obj[:compaction_summary] !== nothing ?
-            String(obj[:compaction_summary]) : ""
-        compacted_up_to = max(0, Int(haskey(obj, :compacted_up_to) ? obj[:compacted_up_to] : 0))
-        compacted_ids = if haskey(obj, :compacted_turn_ids) && obj[:compacted_turn_ids] !== nothing
-            String[String(x) for x in obj[:compacted_turn_ids]]
+        obj isa AbstractDict || return MemoryState()
+        raw_last = haskey(obj, :last_consolidated) ? obj[:last_consolidated] : 0
+        last = raw_last isa Integer ? max(0, Int(raw_last)) : 0
+        raw_failures = haskey(obj, :consolidation_failures) ? obj[:consolidation_failures] : 0
+        failures = raw_failures isa Integer ? max(0, Int(raw_failures)) : 0
+        raw_summary = haskey(obj, :compaction_summary) ? obj[:compaction_summary] : nothing
+        summary = raw_summary isa AbstractString ? String(raw_summary) : ""
+        raw_compacted = haskey(obj, :compacted_up_to) ? obj[:compacted_up_to] : 0
+        compacted_up_to = raw_compacted isa Integer ? max(0, Int(raw_compacted)) : 0
+        raw_ids = haskey(obj, :compacted_turn_ids) ? obj[:compacted_turn_ids] : nothing
+        compacted_ids = if raw_ids isa AbstractVector
+            String[string(x) for x in raw_ids]
         else
             String[]
         end

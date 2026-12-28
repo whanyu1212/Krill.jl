@@ -63,3 +63,13 @@ function make_mock_openai_provider(; kwargs...)
         max_retries = 0,
     )
 end
+
+"""Poll `pred()` until it returns true or `timeout_s` elapses, avoiding fixed `sleep()` waits."""
+function wait_until(pred::Function; timeout_s::Real = 20.0, interval_s::Real = 0.005)
+    deadline = time() + Float64(timeout_s)
+    while time() < deadline
+        pred() && return true
+        sleep(interval_s)
+    end
+    return pred()
+end

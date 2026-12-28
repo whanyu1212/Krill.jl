@@ -64,7 +64,8 @@ function clawhub_search(client::ClawHubClient, query::AbstractString; limit::Int
     items = if result isa AbstractVector
         result
     elseif result isa AbstractDict
-        get(result, :skills, get(result, :results, get(result, :items, Any[])))
+        raw = get(result, :skills, get(result, :results, get(result, :items, Any[])))
+        raw isa AbstractVector ? raw : Any[]
     else
         Any[]
     end
@@ -123,13 +124,14 @@ function clawhub_download(
     if resp.status >= 400
         body_preview = String(resp.body)
         if length(body_preview) > 200
-            body_preview = body_preview[1:200] * "…"
+            body_preview = first(body_preview, 200) * "…"
         end
         throw(ErrorException("ClawHub download error $(resp.status): $(body_preview)"))
     end
 
-    mkpath(String(dest_dir))
-    zip_path = joinpath(String(dest_dir), "$(s).zip")
+    dest = String(dest_dir)::String
+    mkpath(dest)
+    zip_path = joinpath(dest, "$(s).zip")
     write(zip_path, resp.body)
 
     # Compute SHA256 of the downloaded ZIP

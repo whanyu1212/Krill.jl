@@ -113,7 +113,9 @@ function _slash_command(text::AbstractString)
     !startswith(raw, "/") && return nothing
     m = match(r"^/([A-Za-z]+)\b", raw)
     m === nothing && return nothing
-    return lowercase(String(m.captures[1]))
+    cap = m.captures[1]
+    cap === nothing && return nothing
+    return lowercase(String(cap))
 end
 
 function _is_command_message(text::AbstractString)
@@ -128,7 +130,9 @@ end
 function _remember_fact(text::AbstractString)
     m = match(r"^/remember\s+(.*)"is, strip(String(text)))
     m === nothing && return nothing
-    fact = strip(String(m.captures[1]))
+    cap = m.captures[1]
+    cap === nothing && return nothing
+    fact = strip(String(cap))
     isempty(fact) && return nothing
     return fact
 end
@@ -151,7 +155,7 @@ function _interrupt_active_session_task!(session_tasks::Dict{String,Task}, sessi
         return false
     end
     try
-        Base.throwto(running, InterruptException())
+        schedule(running, InterruptException(); error = true)
     catch _
         return false
     end
@@ -257,6 +261,30 @@ function run_session_loop!(
     cancel_scope::Union{Nothing,SessionCancelScope} = nothing,
     global_memory_store::Union{Nothing,GlobalMemoryStore} = nothing,
     global_memory_provider = nothing,
+)
+    return _run_session_loop_impl!(
+        hub,
+        running,
+        store,
+        processor,
+        before_process,
+        after_process,
+        cancel_scope,
+        global_memory_store,
+        global_memory_provider,
+    )
+end
+
+function _run_session_loop_impl!(
+    hub::MessageHubState,
+    running::Ref{Bool},
+    store::SessionStore,
+    @nospecialize(processor::Function),
+    @nospecialize(before_process::Union{Nothing,Function}),
+    @nospecialize(after_process::Union{Nothing,Function}),
+    cancel_scope::Union{Nothing,SessionCancelScope},
+    global_memory_store::Union{Nothing,GlobalMemoryStore},
+    @nospecialize(global_memory_provider),
 )
     # Track the last spawned task per session to enforce FIFO ordering
     session_tasks = Dict{String,Task}()

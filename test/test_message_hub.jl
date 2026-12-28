@@ -155,8 +155,7 @@ end
         start_dispatch!(manager)
         publish_outbound!(hub, msg)
 
-        # Give the async task time to consume
-        sleep(0.05)
+        @test wait_until(() -> !isempty(delivered))
         stop_dispatch!(manager)
 
         @test length(delivered) == 1
@@ -177,7 +176,7 @@ end
         start_dispatch!(manager)
         publish_outbound!(hub, msg)
 
-        sleep(0.05)
+        @test wait_until(() -> manager.failed_count >= 1)
         stop_dispatch!(manager)
 
         @test manager.running == false
@@ -205,7 +204,7 @@ end
             channel = :telegram, session_key = "t:1", chat_id = "1", text = "ok",
         ))
 
-        sleep(0.1)
+        @test wait_until(() -> length(delivered) >= 1)
         stop_dispatch!(manager)
 
         @test length(delivered) == 1
@@ -236,7 +235,7 @@ end
 
         start_dispatch!(manager)
         publish_outbound!(hub, msg)
-        sleep(0.65)
+        @test wait_until(() -> length(delivered) >= 1; timeout_s = 5.0)
         stop_dispatch!(manager)
 
         @test attempts[] == 2
@@ -247,21 +246,23 @@ end
     @testset "delivery policy timeout marks failure and records dead letter" begin
         hub = MessageHubState(outbound_capacity = 4)
         manager = ChannelManagerState(hub)
+        release = Base.Event()
 
-        register_sender!(manager, :telegram, msg -> sleep(0.05))
+        register_sender!(manager, :telegram, msg -> wait(release))
 
         msg = OutboundMessage(
             channel = :telegram,
             session_key = "telegram:2",
             chat_id = "2",
             text = "timeout me",
-            delivery_policy = DeliveryPolicy(max_retries = 0, timeout_ms = 10),
+            delivery_policy = DeliveryPolicy(max_retries = 0, timeout_ms = 20),
         )
 
         start_dispatch!(manager)
         publish_outbound!(hub, msg)
-        sleep(0.1)
+        @test wait_until(() -> manager.failed_count >= 1)
         stop_dispatch!(manager)
+        notify(release)
 
         @test manager.failed_count >= 1
         @test !isempty(manager.dead_letters)
@@ -286,7 +287,7 @@ end
 
         start_dispatch!(manager)
         publish_outbound!(hub, msg)
-        sleep(0.05)
+        @test wait_until(() -> manager.dropped_count >= 1)
         stop_dispatch!(manager)
 
         @test calls[] == 0
@@ -318,7 +319,7 @@ end
         publish_outbound!(hub, low)
         publish_outbound!(hub, high)
         start_dispatch!(manager)
-        sleep(0.08)
+        @test wait_until(() -> length(delivered_texts) >= 2)
         stop_dispatch!(manager)
 
         @test delivered_texts[1] == "high"

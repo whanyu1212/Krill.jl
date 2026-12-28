@@ -94,9 +94,9 @@ mutable struct RuntimeState
     last_successful_send_at::Ref{Union{Nothing,DateTime}}
 end
 
-# Single channel convenience
+# Single channel convenience (uses Vector{AbstractChannel} to avoid per-channel-type specialization)
 function RuntimeState(channel::AbstractChannel; kwargs...)
-    return RuntimeState([channel]; kwargs...)
+    return RuntimeState(AbstractChannel[channel]; kwargs...)
 end
 
 """
@@ -176,6 +176,7 @@ function RuntimeState(
     dead_letter_path::Union{Nothing,AbstractString} = nothing,
     on_dispatch::Union{Nothing,Function} = nothing,
 )
+    norm_channels = AbstractChannel[ch for ch in channels]
     # When an LLM provider is given, pack all config into an Agent and delegate
     if llm_provider !== nothing
         agent = Agent(llm_provider;
@@ -252,7 +253,7 @@ function RuntimeState(
             mcp_servers = llm_mcp_servers,
             mcp_connect_fn = llm_mcp_connect_fn,
         )
-        return RuntimeState(channels, agent;
+        return RuntimeState(norm_channels, agent;
             hub = hub,
             consumer = consumer,
             store = store,
@@ -266,7 +267,7 @@ function RuntimeState(
     # Echo-only runtime (no LLM provider)
     !isempty(llm_mcp_servers) && throw(ArgumentError("llm_mcp_servers requires llm_provider"))
 
-    return _build_runtime(channels;
+    return _build_runtime(norm_channels;
         hub = hub, consumer = consumer, store = store, processor = processor,
         dedup_capacity = dedup_capacity, workspace = workspace, data_dir = data_dir,
         dead_letter_path = dead_letter_path, on_dispatch = on_dispatch,
@@ -290,6 +291,31 @@ function RuntimeState(
     dead_letter_path::Union{Nothing,AbstractString} = nothing,
     on_dispatch::Union{Nothing,Function} = nothing,
     global_memory_store::Union{Nothing,GlobalMemoryStore} = nothing,
+)
+    norm_channels = channels isa Vector{AbstractChannel} ? channels : AbstractChannel[ch for ch in channels]
+    return _build_agent_runtime(
+        norm_channels,
+        agent,
+        hub,
+        consumer,
+        store,
+        dedup_capacity,
+        dead_letter_path === nothing ? nothing : String(dead_letter_path),
+        on_dispatch,
+        global_memory_store,
+    )
+end
+
+function _build_agent_runtime(
+    channels::Vector{AbstractChannel},
+    agent::Agent,
+    hub::MessageHubState,
+    @nospecialize(consumer::Union{Nothing,Function}),
+    store::Union{Nothing,SessionStore},
+    dedup_capacity::Int,
+    dead_letter_path::Union{Nothing,String},
+    @nospecialize(on_dispatch::Union{Nothing,Function}),
+    global_memory_store::Union{Nothing,GlobalMemoryStore},
 )
     workspace = agent.workspace
     data_dir = agent.data_dir
@@ -1027,7 +1053,7 @@ end
 
 # Single-channel convenience: RuntimeState(channel, agent; ...)
 function RuntimeState(channel::AbstractChannel, agent::Agent; kwargs...)
-    return RuntimeState([channel], agent; kwargs...)
+    return RuntimeState(AbstractChannel[channel], agent; kwargs...)
 end
 
 # Echo-only runtime (no LLM provider) — shared by flat-kwargs path
@@ -1121,8 +1147,9 @@ function start!(rt::RuntimeState)
         )
     end
 
-    if rt.cron_service !== nothing
-        Cron.start!(rt.cron_service)
+    cs = rt.cron_service
+    if cs !== nothing
+        Cron.start!(cs)
     end
 
     channel_names = [channel_name(cs.channel) for cs in rt.channel_states]
@@ -1283,6 +1310,8 @@ function status(rt::RuntimeState)
     mcp_set = rt.mcp_connections
     mcp_connected = mcp_set === nothing ? 0 : length(mcp_set.clients)
     mcp_failed = mcp_set === nothing ? 0 : length(mcp_set.failed_servers)
+    cron_svc = rt.cron_service
+    sub_mgr = rt.subagent_manager
 
     channel_status = Dict{String,Any}()
     for cs in rt.channel_states
@@ -1311,12 +1340,11 @@ function status(rt::RuntimeState)
         "dispatch_pending" => ds["pending"],
         "mcp_connected_servers" => mcp_connected,
         "mcp_failed_servers" => mcp_failed,
-        "cron_enabled" => rt.cron_service !== nothing,
-        "cron_job_count" => rt.cron_service === nothing ? 0 : length(rt.cron_service.jobs),
-        "subagents_enabled" => rt.subagent_manager !== nothing,
-        "subagents_total" => rt.subagent_manager === nothing ? 0 : subagent_count(rt.subagent_manager),
-        "subagents_running" =>
-            rt.subagent_manager === nothing ? 0 : subagent_count(rt.subagent_manager; running_only = true),
+        "cron_enabled" => cron_svc !== nothing,
+        "cron_job_count" => cron_svc === nothing ? 0 : length(cron_svc.jobs),
+        "subagents_enabled" => sub_mgr !== nothing,
+        "subagents_total" => sub_mgr === nothing ? 0 : subagent_count(sub_mgr),
+        "subagents_running" => sub_mgr === nothing ? 0 : subagent_count(sub_mgr; running_only = true),
     )
 end
 

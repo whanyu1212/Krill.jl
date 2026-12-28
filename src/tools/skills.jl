@@ -53,11 +53,17 @@ function _parse_frontmatter(content::AbstractString)
     fm_match = match(r"^---\n(.*?)\n---\n?"s, text)
     fm_match === nothing && return meta
 
-    for line in split(String(fm_match.captures[1]), '\n')
+    fm_body = fm_match.captures[1]
+    fm_body === nothing && return meta
+
+    for line in split(String(fm_body), '\n')
         m = match(r"^\s*([^#:]+?)\s*:\s*(.*?)\s*$", line)
         m === nothing && continue
-        key = String(m.captures[1])
-        value = String(m.captures[2])
+        kcap = m.captures[1]
+        vcap = m.captures[2]
+        (kcap === nothing || vcap === nothing) && continue
+        key = String(kcap)
+        value = String(vcap)
         # Strip surrounding quotes
         if length(value) >= 2 && ((value[1] == '"' && value[end] == '"') || (value[1] == '\'' && value[end] == '\''))
             value = value[2:(end - 1)]

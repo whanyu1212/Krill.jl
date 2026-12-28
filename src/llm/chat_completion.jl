@@ -253,13 +253,14 @@ function chat_completion(
 
     effort = _reasoning_effort_from(reasoning)
     _maybe_add!(payload, "reasoning_effort", effort)
-    if provider.extra_body !== nothing
+    extra = provider.extra_body
+    if extra !== nothing
         if provider isa OpenAICompatProvider
-            for (k, v) in provider.extra_body
+            for (k, v) in extra
                 payload[String(k)] = v
             end
         else
-            payload["extra_body"] = provider.extra_body
+            payload["extra_body"] = extra
         end
     end
     if stream

@@ -36,10 +36,13 @@ function _process_responses_sse_event!(p::_ResponsesSSEParser, raw_data::String)
         return nothing
     end
     ev isa AbstractDict || return nothing
-    etype = haskey(ev, :type) ? String(ev[:type]) : ""
-    if etype == "response.output_text.delta" && haskey(ev, :delta) && ev[:delta] isa AbstractString
-        p.emitted_delta = true
-        _invoke_on_delta(p.on_delta, ev[:delta])
+    etype = haskey(ev, :type) ? string(ev[:type]) : ""
+    if etype == "response.output_text.delta" && haskey(ev, :delta)
+        delta = ev[:delta]
+        if delta isa AbstractString
+            p.emitted_delta = true
+            _invoke_on_delta(p.on_delta, String(delta))
+        end
     end
     return nothing
 end
@@ -131,7 +134,7 @@ function _process_chat_sse_event!(p::_ChatSSEParser, raw_data::String)
         throw(OpenAIAPIError(p.endpoint_label, msg, 0, false))
     end
     if haskey(parsed, :id) && parsed[:id] !== nothing
-        p.response_id = String(parsed[:id])
+        p.response_id = string(parsed[:id])
     end
     if haskey(parsed, :usage) && parsed[:usage] !== nothing
         u = _extract_chat_usage(parsed)
@@ -310,9 +313,9 @@ function _process_gemini_sse_event!(p::_GeminiSSEParser, raw_data::String)
         throw(OpenAIAPIError(p.endpoint_label, msg, 0, false))
     end
     if haskey(parsed, :responseId) && parsed[:responseId] !== nothing
-        p.response_id = String(parsed[:responseId])
+        p.response_id = string(parsed[:responseId])
     elseif haskey(parsed, :id) && parsed[:id] !== nothing
-        p.response_id = String(parsed[:id])
+        p.response_id = string(parsed[:id])
     end
     if haskey(parsed, :usageMetadata)
         u = _extract_gemini_usage(parsed)
@@ -320,7 +323,9 @@ function _process_gemini_sse_event!(p::_GeminiSSEParser, raw_data::String)
     end
 
     haskey(parsed, :candidates) || return nothing
-    for candidate in parsed[:candidates]
+    candidates = parsed[:candidates]
+    candidates isa AbstractVector || return nothing
+    for candidate in candidates
         if haskey(candidate, :finishReason) && candidate[:finishReason] !== nothing &&
            !isempty(strip(string(candidate[:finishReason])))
             p.saw_finish_reason = true

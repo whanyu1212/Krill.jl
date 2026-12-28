@@ -225,7 +225,9 @@ function _resolved_transport(server::MCPServer)
     if server.command !== nothing
         return :stdio
     end
-    endpoint = lowercase(strip(String(server.url)))
+    url = server.url
+    url === nothing && throw(ArgumentError("MCP server $(server.name) requires either command or url"))
+    endpoint = lowercase(strip(String(url)))
     return endswith(endpoint, "/sse") ? :sse : :streamable_http
 end
 
@@ -287,8 +289,9 @@ function _format_rpc_error(err_raw)
 end
 
 function _stdio_process_alive(client::MCPStdioClient)
-    client.proc === nothing && return false
-    return process_running(client.proc)
+    proc = client.proc
+    proc === nothing && return false
+    return process_running(proc)
 end
 
 function _stdio_reader_alive(client::MCPStdioClient)
@@ -617,12 +620,16 @@ function _rpc(
 
     headers = _http_headers_for_client(client)
 
+    url = client.server.url
+    url === nothing && throw(ArgumentError("MCP HTTP server $(client.server.name) requires url"))
+    url_str = String(url)
+
     last_error = nothing
     for attempt in 1:(_MCP_HTTP_MAX_RETRIES + 1)
         response = try
             client.http_request(
                 "POST",
-                String(client.server.url),
+                url_str,
                 headers,
                 JSON3.write(req);
                 readtimeout = _http_readtimeout(timeout_s),
@@ -715,6 +722,8 @@ function _send_initialized_notification!(client::MCPStdioClient)
 end
 
 function _send_initialized_notification!(client::MCPHTTPClient)
+    url = client.server.url
+    url === nothing && return nothing
     notif = Dict{String,Any}(
         "jsonrpc" => "2.0",
         "method" => "notifications/initialized",
@@ -724,7 +733,7 @@ function _send_initialized_notification!(client::MCPHTTPClient)
     try
         client.http_request(
             "POST",
-            String(client.server.url),
+            String(url),
             headers,
             JSON3.write(notif);
             readtimeout = _http_readtimeout(client.server.request_timeout_s),
@@ -1048,7 +1057,9 @@ function register_mcp_tools!(
     timeout_val > 0 || throw(ArgumentError("tool_timeout_s must be > 0"))
 
     registered = String[]
-    for descriptor in list_tools(client)
+    descriptors = list_tools(client)
+    descriptors === nothing && return registered
+    for descriptor in descriptors
         raw_name = String(get(descriptor, "name", ""))
         isempty(raw_name) && continue
         wrapped_name = mcp_wrapped_tool_name(sname, raw_name)

@@ -15,28 +15,32 @@ function _parse_codex_result(lines::Vector{String})
         isempty(stripped) && continue
         try
             event = JSON3.read(stripped)
+            event isa AbstractDict || continue
             etype = get(event, :type, nothing)
 
             if etype == "thread.started"
                 thread_id = get(event, :thread_id, nothing)
             elseif etype == "item.completed"
                 item = get(event, :item, nothing)
-                item === nothing && continue
+                item isa AbstractDict || continue
                 itype = get(item, :type, nothing)
                 if itype == "agent_message"
                     last_message = get(item, :text, nothing)
                 end
             elseif etype == "turn.completed"
                 usage = get(event, :usage, nothing)
-                if usage !== nothing
-                    total_input_tokens += get(usage, :input_tokens, 0)
-                    total_output_tokens += get(usage, :output_tokens, 0)
-                    total_cached_tokens += get(usage, :cached_input_tokens, 0)
+                if usage isa AbstractDict
+                    in_tok = get(usage, :input_tokens, 0)
+                    out_tok = get(usage, :output_tokens, 0)
+                    cached_tok = get(usage, :cached_input_tokens, 0)
+                    in_tok isa Integer && (total_input_tokens += Int(in_tok))
+                    out_tok isa Integer && (total_output_tokens += Int(out_tok))
+                    cached_tok isa Integer && (total_cached_tokens += Int(cached_tok))
                 end
             elseif etype == "turn.failed"
                 had_error = true
                 err = get(event, :error, nothing)
-                if err !== nothing
+                if err isa AbstractDict
                     error_msg = get(err, :message, nothing)
                 end
             elseif etype == "error"
@@ -68,16 +72,18 @@ end
 function _extract_codex_progress(line::AbstractString)
     try
         event = JSON3.read(line)
+        event isa AbstractDict || return nothing
         etype = get(event, :type, nothing)
         if etype == "item.completed"
             item = get(event, :item, nothing)
-            item === nothing && return nothing
+            item isa AbstractDict || return nothing
             itype = get(item, :type, nothing)
             if itype == "command_execution"
                 cmd = get(item, :command, nothing)
                 status = get(item, :status, nothing)
                 if cmd !== nothing
-                    short_cmd = length(string(cmd)) > 80 ? string(cmd)[1:80] * "…" : string(cmd)
+                    cmd_str = string(cmd)
+                    short_cmd = length(cmd_str) > 80 ? first(cmd_str, 80) * "…" : cmd_str
                     return "Ran: $(short_cmd) ($(status))"
                 end
             end

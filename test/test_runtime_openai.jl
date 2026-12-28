@@ -90,7 +90,7 @@ if !KRILL_FAST_TESTS
             )
 
             start!(runtime)
-            sleep(0.5)
+            @test wait_until(() -> telegram_calls["sendMessage"] >= 1)
             shutdown!(runtime)
 
             @test telegram_calls["sendChatAction"] >= 1
@@ -229,7 +229,7 @@ if !KRILL_FAST_TESTS
             )
 
             start!(runtime)
-            sleep(0.5)
+            @test wait_until(() -> telegram_calls["sendMessage"] >= 2)
             shutdown!(runtime)
 
             @test telegram_calls["sendMessage"] == 2

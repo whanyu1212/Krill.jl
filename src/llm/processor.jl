@@ -158,7 +158,7 @@ function _load_bounded_global_memory(
 end
 
 function _invoke_instructions_builder(
-    builder::Function,
+    @nospecialize(builder::Function),
     msg::InboundMessage,
     base_instructions::Union{Nothing,AbstractString},
     memory_text::Union{Nothing,AbstractString},

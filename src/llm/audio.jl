@@ -90,8 +90,9 @@ function transcribe_audio(
     raw = String(response.body)
     try
         parsed = JSON3.read(raw)
-        if parsed isa AbstractDict && haskey(parsed, :text) && parsed[:text] !== nothing
-            return strip(String(parsed[:text]))
+        if parsed isa AbstractDict && haskey(parsed, :text)
+            txt = parsed[:text]
+            txt isa AbstractString && return strip(String(txt))
         end
     catch _
     end

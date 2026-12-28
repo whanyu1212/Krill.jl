@@ -134,7 +134,9 @@ function load_history(store::SessionStore, session_key::AbstractString)
     for line in eachline(path)
         stripped = strip(line)
         isempty(stripped) && continue
-        push!(history, _dict_to_turn(JSON3.read(stripped)))
+        parsed = JSON3.read(stripped)
+        parsed isa AbstractDict || continue
+        push!(history, _dict_to_turn(parsed))
     end
     return history
 end
