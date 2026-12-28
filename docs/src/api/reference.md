@@ -168,6 +168,7 @@ Krill.consolidate_global_memory!
 Krill.BM25Document
 Krill.BM25Index
 Krill.SearchResult
+Krill.add_document!
 Krill.bm25_index
 Krill.bm25_search
 Krill.rrf_fuse
