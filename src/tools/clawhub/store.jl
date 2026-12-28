@@ -52,7 +52,8 @@ mutable struct SkillStore
 end
 
 function SkillStore(; data_dir::AbstractString)
-    root = joinpath(String(data_dir), "skill_store")
+    base_dir = String(data_dir)::String
+    root = joinpath(base_dir, "skill_store")
     mkpath(joinpath(root, "quarantine"))
     mkpath(joinpath(root, "verified"))
     store = SkillStore(root, Dict{String,SkillManifestEntry}(), ReentrantLock())

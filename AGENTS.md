@@ -97,9 +97,11 @@
 - `julia --project=. --threads=auto bin/krill.jl --config /path/to/krill.toml`
   Run with an explicit config path.
 - `bash scripts/test.sh`
-  Preferred full-suite command. Runs `Pkg.test()` and removes macOS `._*` artifacts on exit.
+  Preferred full-suite command. Runs `Pkg.test()` across balanced parallel worker processes (`KRILL_TEST_WORKERS`, default up to 4; set `KRILL_PARALLEL_TESTS=0` for serial execution or `KRILL_TEST_FILTER=foo,bar` to target specific files) and removes macOS `._*` artifacts on exit.
 - `bash scripts/test_fast.sh`
   Fast local iteration path with `KRILL_FAST_TESTS=1`.
+- `bash scripts/test_jet.sh`
+  Run `JET.report_package(Krill; target_modules=(Krill,))` in an isolated `@krill_jet` environment (also runs as a separate parallel CI job so it never slows down ordinary test runs).
 - `bash scripts/test_channels.sh`
 - `bash scripts/test_tools_mcp.sh`
 - `bash scripts/test_skills.sh`
@@ -118,7 +120,7 @@
   Run local docs preview.
 
 ## Test Map
-- `test/runtests.jl` includes the full suite and shared imports.
+- `test/runtests.jl` includes the full suite, parallel shard coordinator, and shared imports.
 - Core transport coverage:
   - `test/test_types.jl`
   - `test/test_message_hub.jl`
@@ -155,7 +157,8 @@
   - `test/test_security.jl`
   - `test/test_gap_fixes.jl`
 - Code quality:
-  - Aqua runs from `test/runtests.jl`.
+  - Aqua runs from `test/runtests.jl` (in parallel with test shards).
+  - JET static analysis runs via `bash scripts/test_jet.sh` and CI.
 
 ## Coding Style And Naming Conventions
 - Use 4-space indentation and no tabs.
@@ -168,6 +171,17 @@
 - Validate boundary inputs with `ArgumentError` and keep fallback behavior explicit.
 - Extend grouped agent config structs before adding new flat runtime flags.
 - Preserve include ordering when moving code across files; this package is assembled by `include`, not by isolated modules with automatic load resolution.
+
+## Idiomatic Julia Guidelines
+- **Keep structs concretely typed, except intentionally type-erased callbacks**: use concrete field types for hot data structs (`BM25Document`, `TurnRecord`, `InboundMessage`) and `::Function` (non-parametric) for I/O callback/hook fields so each mock or closure does not trigger a new struct/method specialization.
+- **Prevent JIT explosion on I/O boundaries**: normalize heterogeneous vectors like `AbstractChannel[ch]` and delegate large keyword entry points to positional helpers with `@nospecialize` on callback arguments (`_build_agent_runtime`, `_run_session_loop_impl!`, `register_sender!`, `_safe_call`). Never put `@nospecialize` inside keyword type constructors or on >32-arg keyword bodies.
+- **Bind nullable mutable struct fields to locals before narrowing**: Julia cannot narrow `obj.field !== nothing` across a second field access on a `mutable struct` (both a type instability and a TOCTOU race). Always write `val = obj.field; if val !== nothing ... end`.
+- **Guard `JSON3.read` results before indexing**: `JSON3.read` returns a 7-way union (`Nothing`, `Bool`, `Float64`, `Int64`, `String`, `JSON3.Array`, `JSON3.Object`). Narrow with `parsed isa AbstractDict` / `isa AbstractVector` and bind indexed values to locals before `Int(...)` / `String(...)` / boolean checks.
+- **Avoid `Core.Box` closure captures**: do not mutate outer scalar variables inside nested closures in loops; pass state explicitly to a small helper function instead.
+- **Use UTF-8 safe string slicing**: prefer `first(str, n)` over `str[1:n]` when truncating arbitrary text that may contain multibyte characters.
+- **Cancel tasks with `schedule(task, InterruptException(); error = true)`**: never use `Base.throwto`, which is unsafe and can deadlock `Threads.@spawn` tasks.
+- **Keep tests fast and deterministic**: extract pure helpers for timing/backoff math (e.g., `_retry_delay`) and use `wait_until(...)` or `Base.Event()` gates instead of fixed `sleep(...)` waits.
+- **Keep `JET.report_package` clean**: new code should pass `bash scripts/test_jet.sh` with 0 reports alongside `Aqua.test_all`.
 
 ## Working Safely In This Repo
 - Check `git status --short` before editing. The worktree may be dirty.
@@ -196,4 +210,4 @@
 ## Change Readiness
 - Add regression tests for every behavior change.
 - A change touching tools, prompt context, channels, runtime wiring, persistence, or provider payload mapping is not complete without tests.
-- The default merge bar is `bash scripts/test.sh` passing.
+- The default merge bar is `bash scripts/test.sh` and `bash scripts/test_jet.sh` passing.

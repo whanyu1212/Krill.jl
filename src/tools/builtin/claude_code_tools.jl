@@ -10,8 +10,10 @@ function _parse_stream_json_result(lines::Vector{String})
         isempty(stripped) && continue
         try
             event = JSON3.read(stripped)
+            event isa AbstractDict || continue
             if get(event, :type, nothing) == "rate_limit_event"
-                rate_limit_info = get(event, :rate_limit_info, nothing)
+                rli = get(event, :rate_limit_info, nothing)
+                rli isa AbstractDict && (rate_limit_info = rli)
             end
         catch e
             @debug "claude_code: skipping unparseable stream line" line=stripped exception=e
@@ -24,12 +26,13 @@ function _parse_stream_json_result(lines::Vector{String})
         isempty(line) && continue
         try
             event = JSON3.read(line)
+            event isa AbstractDict || continue
             get(event, :type, nothing) == "result" || continue
 
-            is_error = get(event, :is_error, false)
+            is_error = get(event, :is_error, false) === true
             result = get(event, :result, nothing)
             cost = get(event, :total_cost_usd, nothing)
-            subtype = get(event, :subtype, "")
+            subtype = string(get(event, :subtype, ""))
             session_id = get(event, :session_id, nothing)
 
             parts = String[]
@@ -39,17 +42,17 @@ function _parse_stream_json_result(lines::Vector{String})
             if result !== nothing && !isempty(string(result))
                 push!(parts, string(result))
             end
-            if cost !== nothing
-                push!(parts, "\n[Cost: \$$(round(cost; digits=4))]")
+            if cost isa Real
+                push!(parts, "\n[Cost: \$$(round(Float64(cost); digits=4))]")
             end
             if session_id !== nothing
                 push!(parts, "[Session: $(session_id)]")
             end
-            if rate_limit_info !== nothing
-                status = get(rate_limit_info, :status, "unknown")
+            if rate_limit_info isa AbstractDict
+                status = string(get(rate_limit_info, :status, "unknown"))
                 resets_at = get(rate_limit_info, :resetsAt, nothing)
-                if resets_at !== nothing
-                    reset_time = Dates.unix2datetime(resets_at)
+                if resets_at isa Real
+                    reset_time = Dates.unix2datetime(Float64(resets_at))
                     push!(parts, "[Rate limit: $(status), resets $(Dates.format(reset_time, "HH:MM")) UTC]")
                 else
                     push!(parts, "[Rate limit: $(status)]")
@@ -67,25 +70,27 @@ end
 function _extract_progress_event(line::AbstractString)
     try
         event = JSON3.read(line)
+        event isa AbstractDict || return nothing
         etype = get(event, :type, nothing)
 
         if etype == "assistant"
             msg = get(event, :message, nothing)
-            msg === nothing && return nothing
+            msg isa AbstractDict || return nothing
             content = get(msg, :content, nothing)
-            content === nothing && return nothing
+            content isa AbstractVector || return nothing
             for part in content
+                part isa AbstractDict || continue
                 ptype = get(part, :type, nothing)
                 if ptype == "tool_use"
-                    tool_name = get(part, :name, "tool")
+                    tool_name = string(get(part, :name, "tool"))
                     return "Using $(tool_name)..."
                 end
             end
             return nothing  # skip text deltas
         elseif etype == "rate_limit_event"
             info = get(event, :rate_limit_info, nothing)
-            info === nothing && return nothing
-            status = get(info, :status, "unknown")
+            info isa AbstractDict || return nothing
+            status = string(get(info, :status, "unknown"))
             if status != "allowed"
                 return "Rate limit status: $(status)"
             end
@@ -139,15 +144,16 @@ function _check_claude_code_rate_limit()
         isempty(stripped) && continue
         try
             event = JSON3.read(stripped)
+            event isa AbstractDict || continue
             if get(event, :type, nothing) == "rate_limit_event"
                 info = get(event, :rate_limit_info, nothing)
-                info === nothing && continue
-                status = get(info, :status, "unknown")
+                info isa AbstractDict || continue
+                status = string(get(info, :status, "unknown"))
                 resets_at = get(info, :resetsAt, nothing)
                 if status != "allowed"
                     reset_str = ""
-                    if resets_at !== nothing
-                        reset_time = Dates.unix2datetime(resets_at)
+                    if resets_at isa Real
+                        reset_time = Dates.unix2datetime(Float64(resets_at))
                         reset_str = ", resets $(Dates.format(reset_time, "HH:MM")) UTC"
                     end
                     return (ok = false, msg = "Rate limited ($(status)$(reset_str)). Try again later.")

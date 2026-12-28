@@ -90,11 +90,14 @@ function _api_call(client::TelegramClient, method::AbstractString; payload::Dict
             body_str = String(response.body)
             if !isempty(body_str)
                 err_parsed = JSON3.read(body_str)
-                if haskey(err_parsed, :description)
-                    description = String(err_parsed[:description])
-                end
-                if haskey(err_parsed, :error_code)
-                    code = Int(err_parsed[:error_code])
+                if err_parsed isa AbstractDict
+                    if haskey(err_parsed, :description) && err_parsed[:description] !== nothing
+                        description = string(err_parsed[:description])
+                    end
+                    if haskey(err_parsed, :error_code)
+                        ec = err_parsed[:error_code]
+                        ec isa Integer && (code = Int(ec))
+                    end
                 end
             end
         catch _
@@ -103,10 +106,14 @@ function _api_call(client::TelegramClient, method::AbstractString; payload::Dict
     end
 
     parsed = JSON3.read(String(response.body))
-    ok = haskey(parsed, :ok) ? Bool(parsed[:ok]) : false
+    parsed isa AbstractDict ||
+        throw(TelegramAPIError(String(method), "Invalid Telegram API response", Int(response.status)))
+    ok = haskey(parsed, :ok) && parsed[:ok] === true
     if !ok
-        description = haskey(parsed, :description) ? String(parsed[:description]) : "Unknown Telegram API failure"
-        code = haskey(parsed, :error_code) ? Int(parsed[:error_code]) : Int(response.status)
+        raw_desc = haskey(parsed, :description) ? parsed[:description] : nothing
+        description = raw_desc === nothing ? "Unknown Telegram API failure" : string(raw_desc)
+        raw_code = haskey(parsed, :error_code) ? parsed[:error_code] : nothing
+        code = raw_code isa Integer ? Int(raw_code) : Int(response.status)
         throw(TelegramAPIError(String(method), description, code))
     end
 
@@ -282,8 +289,15 @@ function _api_call_multipart(
             body_str = String(response.body)
             if !isempty(body_str)
                 err_parsed = JSON3.read(body_str)
-                haskey(err_parsed, :description) && (description = String(err_parsed[:description]))
-                haskey(err_parsed, :error_code) && (code = Int(err_parsed[:error_code]))
+                if err_parsed isa AbstractDict
+                    if haskey(err_parsed, :description) && err_parsed[:description] !== nothing
+                        description = string(err_parsed[:description])
+                    end
+                    if haskey(err_parsed, :error_code)
+                        ec = err_parsed[:error_code]
+                        ec isa Integer && (code = Int(ec))
+                    end
+                end
             end
         catch _
         end
@@ -291,10 +305,14 @@ function _api_call_multipart(
     end
 
     parsed = JSON3.read(String(response.body))
-    ok = haskey(parsed, :ok) ? Bool(parsed[:ok]) : false
+    parsed isa AbstractDict ||
+        throw(TelegramAPIError(String(method), "Invalid Telegram API response", Int(response.status)))
+    ok = haskey(parsed, :ok) && parsed[:ok] === true
     if !ok
-        description = haskey(parsed, :description) ? String(parsed[:description]) : "Unknown Telegram API failure"
-        code = haskey(parsed, :error_code) ? Int(parsed[:error_code]) : Int(response.status)
+        raw_desc = haskey(parsed, :description) ? parsed[:description] : nothing
+        description = raw_desc === nothing ? "Unknown Telegram API failure" : string(raw_desc)
+        raw_code = haskey(parsed, :error_code) ? parsed[:error_code] : nothing
+        code = raw_code isa Integer ? Int(raw_code) : Int(response.status)
         throw(TelegramAPIError(String(method), description, code))
     end
     return parsed[:result]
@@ -334,15 +352,20 @@ function download_file(
 )
     max_bytes > 0 || throw(ArgumentError("max_bytes must be > 0"))
     info = get_file(client, file_id)
-    if haskey(info, :file_size) && info[:file_size] !== nothing
-        fsize = Int(info[:file_size])
-        if fsize > max_bytes
-            throw(ArgumentError("Telegram file $(file_id) size $(fsize) exceeds max_bytes=$(max_bytes)"))
+    info isa AbstractDict || throw(TelegramAPIError("getFile", "Invalid Telegram getFile response", 0))
+    if haskey(info, :file_size)
+        raw_fsize = info[:file_size]
+        if raw_fsize isa Integer
+            fsize = Int(raw_fsize)
+            if fsize > max_bytes
+                throw(ArgumentError("Telegram file $(file_id) size $(fsize) exceeds max_bytes=$(max_bytes)"))
+            end
         end
     end
-    haskey(info, :file_path) && info[:file_path] !== nothing ||
+    raw_path = haskey(info, :file_path) ? info[:file_path] : nothing
+    raw_path isa AbstractString ||
         throw(TelegramAPIError("getFile", "Telegram getFile response missing file_path", 0))
-    file_url = _telegram_file_download_url(client, String(info[:file_path]))
+    file_url = _telegram_file_download_url(client, String(raw_path))
     response = try
         client.request("GET", file_url, Pair{String,String}[], UInt8[])
     catch e
@@ -758,6 +781,7 @@ function run_polling(
             continue
         end
         running[] || break
+        updates isa AbstractVector || continue
 
         for update in updates
             running[] || break

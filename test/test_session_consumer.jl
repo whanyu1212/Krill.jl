@@ -122,22 +122,13 @@
             ),
         )
 
-        got_reply = false
         reply = nothing
-        deadline = time() + 2
-        while true
-            reply = try_take_outbound!(hub)
-            if reply !== nothing
-                got_reply = true
-                break
-            end
-            sleep(0.05)
-            if time() > deadline
-                break
-            end
+        @test wait_until(; timeout_s = 2.0) do
+            r = try_take_outbound!(hub)
+            r !== nothing && (reply = r; return true)
+            return false
         end
 
-        @test got_reply
         running[] = false
         wait(task)
 
@@ -156,37 +147,42 @@
             processor = echo_processor,
         )
 
+        replies = OutboundMessage[]
+        function drain_until!(n::Int)
+            wait_until(; timeout_s = 3.0) do
+                while true
+                    msg = try_take_outbound!(hub)
+                    msg === nothing && break
+                    push!(replies, msg)
+                end
+                return length(replies) >= n
+            end
+        end
+
         publish_inbound!(
             hub,
             InboundMessage(
                 channel = :telegram, session_key = "telegram:clear", user_id = "clear", chat_id = "100", text = "first",
             ),
         )
-        sleep(0.1)
+        @test drain_until!(1)
         publish_inbound!(
             hub,
             InboundMessage(
                 channel = :telegram, session_key = "telegram:clear", user_id = "clear", chat_id = "100", text = "/new",
             ),
         )
-        sleep(0.1)
+        @test drain_until!(2)
         publish_inbound!(
             hub,
             InboundMessage(
                 channel = :telegram, session_key = "telegram:clear", user_id = "clear", chat_id = "100", text = "second",
             ),
         )
-        sleep(0.3)
+        @test drain_until!(3)
 
         running[] = false
         wait(task)
-
-        replies = OutboundMessage[]
-        while true
-            msg = try_take_outbound!(hub)
-            msg === nothing && break
-            push!(replies, msg)
-        end
 
         @test length(replies) >= 3
         @test message_text(replies[1]) == "first"
@@ -199,82 +195,82 @@
         @test history[2].text == "second"
     end
 
-    if !KRILL_FAST_TESTS
-        @testset "slash command /stop interrupts active task" begin
-            hub = MessageHubState(inbound_capacity = 8, outbound_capacity = 8)
-            store = SessionStore(; workspace = mktempdir())
-            running = Ref(true)
+    @testset "slash command /stop interrupts active task" begin
+        hub = MessageHubState(inbound_capacity = 8, outbound_capacity = 8)
+        store = SessionStore(; workspace = mktempdir())
+        running = Ref(true)
 
-            started = Channel{Bool}(1)
-            release = Channel{Nothing}(1)
-            blocking_processor = (msg, history) -> begin
-                if message_text(msg) == "slow"
-                    put!(started, true)
-                    take!(release)
-                end
-                return message_text(msg)
+        started = Channel{Bool}(1)
+        release = Channel{Nothing}(1)
+        blocking_processor = (msg, history) -> begin
+            if message_text(msg) == "slow"
+                put!(started, true)
+                take!(release)
             end
-
-            task = Threads.@spawn run_session_loop!(hub, running;
-                store = store,
-                processor = blocking_processor,
-            )
-
-            publish_inbound!(
-                hub,
-                InboundMessage(
-                    channel = :telegram, session_key = "telegram:stop", user_id = "stop", chat_id = "300", text = "slow",
-                ),
-            )
-            took = false
-            deadline = time() + 2
-            while time() < deadline && !took
-                if isready(started)
-                    took = true
-                    break
-                end
-                sleep(0.05)
-            end
-            @test took
-            take!(started)
-
-            publish_inbound!(
-                hub,
-                InboundMessage(
-                    channel = :telegram, session_key = "telegram:stop", user_id = "stop", chat_id = "300",
-                    text = "/stop",
-                ),
-            )
-            sleep(0.1)
-            publish_inbound!(
-                hub,
-                InboundMessage(
-                    channel = :telegram, session_key = "telegram:stop", user_id = "stop", chat_id = "300",
-                    text = "after stop",
-                ),
-            )
-            sleep(0.3)
-
-            running[] = false
-            try
-                put!(release, nothing)
-            catch
-                # no-op
-            end
-            wait(task)
-
-            replies = String[]
-            while true
-                msg = try_take_outbound!(hub)
-                msg === nothing && break
-                push!(replies, message_text(msg))
-            end
-
-            @test any(r == "Stopped. The running task has been cancelled." for r in replies)
-            @test any(r == "after stop" for r in replies)
-            @test !any(r == "slow" for r in replies if r != "after stop")
+            return message_text(msg)
         end
-    end # !KRILL_FAST_TESTS
+
+        task = Threads.@spawn run_session_loop!(hub, running;
+            store = store,
+            processor = blocking_processor,
+        )
+
+        publish_inbound!(
+            hub,
+            InboundMessage(
+                channel = :telegram, session_key = "telegram:stop", user_id = "stop", chat_id = "300", text = "slow",
+            ),
+        )
+        @test wait_until(() -> isready(started); timeout_s = 3.0)
+        take!(started)
+
+        replies = String[]
+        function drain_stop_replies!(pred::Function)
+            wait_until(; timeout_s = 3.0) do
+                while true
+                    msg = try_take_outbound!(hub)
+                    msg === nothing && break
+                    push!(replies, message_text(msg))
+                end
+                return pred()
+            end
+        end
+
+        publish_inbound!(
+            hub,
+            InboundMessage(
+                channel = :telegram, session_key = "telegram:stop", user_id = "stop", chat_id = "300",
+                text = "/stop",
+            ),
+        )
+        @test drain_stop_replies!(() -> any(r == "Stopped. The running task has been cancelled." for r in replies))
+        publish_inbound!(
+            hub,
+            InboundMessage(
+                channel = :telegram, session_key = "telegram:stop", user_id = "stop", chat_id = "300",
+                text = "after stop",
+            ),
+        )
+        @test drain_stop_replies!(() -> any(r == "after stop" for r in replies))
+
+        running[] = false
+        try
+            put!(release, nothing)
+        catch
+            # no-op
+        end
+        wait(task)
+
+        while true
+            msg = try_take_outbound!(hub)
+            msg === nothing && break
+            push!(replies, message_text(msg))
+        end
+
+        @test any(r == "Stopped. The running task has been cancelled." for r in replies)
+        @test any(r == "after stop" for r in replies)
+        @test !any(r == "slow" for r in replies if r != "after stop")
+    end
 end
 
 @testset "Krill.jl concurrent session safety" begin

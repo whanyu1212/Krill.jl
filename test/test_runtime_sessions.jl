@@ -56,7 +56,7 @@ if !KRILL_FAST_TESTS
             )
 
             start!(runtime)
-            sleep(0.5)
+            @test wait_until(() -> !isempty(sent_messages))
             shutdown!(runtime)
 
             @test length(sent_messages) == 1

@@ -427,7 +427,10 @@ end
         @test svc.tick_task !== nothing
 
         # Wait for at least one tick
-        sleep(0.5)
+        deadline = time() + 3.0
+        while isempty(published) && time() < deadline
+            sleep(0.005)
+        end
 
         Krill.Cron.stop!(svc)
         @test svc.running[] == false

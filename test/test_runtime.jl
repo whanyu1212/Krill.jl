@@ -134,7 +134,8 @@ if !KRILL_FAST_TESTS
             )
 
             start!(runtime)
-            sleep(0.3)
+            @test wait_until(() -> !isempty(sent_messages))
+            sleep(0.03)  # brief settle to ensure duplicate update isn't sent
             shutdown!(runtime)
 
             @test length(sent_messages) == 1
@@ -142,7 +143,9 @@ if !KRILL_FAST_TESTS
         end
 
         @testset "shutdown is clean" begin
+            polled = Threads.Atomic{Bool}(false)
             mock_request = function (method, url, headers, body)
+                polled[] = true
                 return HTTP.Response(200, JSON3.write(Dict(
                     "ok" => true, "result" => Any[],
                 )))
@@ -160,7 +163,7 @@ if !KRILL_FAST_TESTS
                 )
 
             start!(runtime)
-            sleep(0.1)
+            @test wait_until(() -> polled[])
             shutdown!(runtime)
 
             @test runtime.running[] == false
@@ -170,6 +173,7 @@ if !KRILL_FAST_TESTS
 
         @testset "backpressure does not deadlock" begin
             call_count = Ref(0)
+            sent_count = Threads.Atomic{Int}(0)
 
             mock_request = function (method, url, headers, body)
                 if occursin("getUpdates", url)
@@ -198,6 +202,7 @@ if !KRILL_FAST_TESTS
                         "ok" => true, "result" => Any[],
                     )))
                 elseif occursin("sendMessage", url)
+                    Threads.atomic_add!(sent_count, 1)
                     return HTTP.Response(200, JSON3.write(Dict(
                         "ok" => true,
                         "result" => Dict("message_id" => 99),
@@ -216,7 +221,7 @@ if !KRILL_FAST_TESTS
             )
 
             start!(runtime)
-            sleep(0.3)
+            @test wait_until(() -> call_count[] >= 2 && sent_count[] >= 1)
             shutdown!(runtime)
 
             # If we reach here, no deadlock occurred

@@ -144,32 +144,31 @@ end
 end
 
 # ============================================================================
-# _retry_sleep — deterministic with jitter=false
+# _retry_delay / _retry_sleep — deterministic backoff & clamp math
 # ============================================================================
 
-const _AGENT_FAST = get(ENV, "KRILL_FAST_TESTS", "0") == "1"
+@testset "_retry_delay with RetryConfig (no jitter, jitter, clamp)" begin
+    r = RetryConfig(base_delay_s = 1.0, multiplier = 2.0, max_delay_s = 10.0, jitter = false)
+    p = OpenAIProvider(api_key = "k", model = "gpt-4o-mini")
 
-if !_AGENT_FAST
-    @testset "_retry_sleep with RetryConfig (no jitter)" begin
-        r = RetryConfig(base_delay_s = 1.0, multiplier = 2.0, max_delay_s = 10.0, jitter = false)
-        p = OpenAIProvider(api_key = "k", model = "gpt-4o-mini")
+    @test _LLM._retry_delay(1, r, p) == 1.0
+    @test _LLM._retry_delay(2, r, p) == 2.0
+    @test _LLM._retry_delay(3, r, p) == 4.0
+    @test _LLM._retry_delay(5, r, p) == 10.0  # clamped to max_delay_s
 
-        t1 = @elapsed _LLM._retry_sleep(1, r, p)  # 1.0 * 2^0 = 1.0
-        t2 = @elapsed _LLM._retry_sleep(2, r, p)  # 1.0 * 2^1 = 2.0
-        t3 = @elapsed _LLM._retry_sleep(5, r, p)  # clamped to 10.0
+    rj = RetryConfig(base_delay_s = 2.0, multiplier = 2.0, max_delay_s = 10.0, jitter = true)
+    @test _LLM._retry_delay(1, rj, p; rng_val = 0.0) == 1.5
+    @test _LLM._retry_delay(1, rj, p; rng_val = 1.0) == 2.0
+end
 
-        @test t1 >= 0.9 && t1 < 1.5
-        @test t2 >= 1.8 && t2 < 2.5
-        @test t3 >= 9.5 && t3 < 11.0
-    end
-
-    @testset "_retry_sleep falls back to provider when retry_config=nothing" begin
-        # provider has max_retries=2, retry_base=0.1 — fallback path
-        p = OpenAIProvider(api_key = "k", model = "gpt-4o-mini",
-            max_retries = 2, retry_base_seconds = 0.1)
-        t = @elapsed _LLM._retry_sleep(1, nothing, p)  # 0.1 * 2^0 = 0.1
-        @test t >= 0.08 && t < 0.5
-    end
+@testset "_retry_delay falls back to provider when retry_config=nothing" begin
+    p = OpenAIProvider(api_key = "k", model = "gpt-4o-mini",
+        max_retries = 2, retry_base_seconds = 0.1)
+    @test isapprox(_LLM._retry_delay(1, nothing, p), 0.1; atol = 1e-12)
+    @test isapprox(_LLM._retry_delay(2, nothing, p), 0.2; atol = 1e-12)
+    # Smoke-test _retry_sleep with a tiny delay
+    r_tiny = RetryConfig(base_delay_s = 0.001, max_delay_s = 0.001, jitter = false)
+    @test _LLM._retry_sleep(1, r_tiny, p) === nothing
 end
 
 # ============================================================================

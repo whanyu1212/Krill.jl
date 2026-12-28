@@ -52,17 +52,19 @@ _provider_retry_base(provider::AbstractLLMProvider) = provider.retry_base_second
 function _extract_error_description(body::AbstractString, fallback::AbstractString)
     try
         parsed = JSON3.read(body)
-        if haskey(parsed, :error)
-            err = parsed[:error]
-            if err isa AbstractString
-                return String(err)
-            elseif haskey(err, :message)
-                return String(err[:message])
+        if parsed isa AbstractDict
+            if haskey(parsed, :error)
+                err = parsed[:error]
+                if err isa AbstractString
+                    return String(err)
+                elseif err isa AbstractDict && haskey(err, :message)
+                    return string(err[:message])
+                end
+            elseif haskey(parsed, :detail)
+                return string(parsed[:detail])
+            elseif haskey(parsed, :message)
+                return string(parsed[:message])
             end
-        elseif haskey(parsed, :detail)
-            return String(parsed[:detail])
-        elseif haskey(parsed, :message)
-            return String(parsed[:message])
         end
     catch _
     end
@@ -152,6 +154,15 @@ function _refresh_codex_tokens!(provider::CodexProvider; force::Bool = false)
             )
         end
 
+        parsed isa AbstractDict || throw(
+            OpenAIAPIError(
+                "POST oauth/token",
+                "Codex OAuth refresh response is not a JSON object",
+                Int(response.status),
+                false,
+            ),
+        )
+
         new_access = haskey(parsed, :access_token) ? _nonempty_string_or_nothing(parsed[:access_token]) : nothing
         new_access === nothing && throw(
             OpenAIAPIError(
@@ -170,8 +181,9 @@ function _refresh_codex_tokens!(provider::CodexProvider; force::Bool = false)
 
         if provider.account_id === nothing
             derived = _extract_chatgpt_account_id(new_access)
-            if derived === nothing && provider.id_token !== nothing
-                derived = _extract_chatgpt_account_id(provider.id_token)
+            cur_id = provider.id_token
+            if derived === nothing && cur_id !== nothing
+                derived = _extract_chatgpt_account_id(cur_id)
             end
             provider.account_id = derived
         end
@@ -498,15 +510,21 @@ function _post_json_stream(
     error("unreachable")
 end
 
-# Compute and apply sleep duration for a retry attempt.
+# Compute sleep duration (seconds) for a retry attempt.
 # Uses RetryConfig when provided (with optional jitter), otherwise falls back to
 # the provider's retry_base_seconds with plain exponential backoff.
-function _retry_sleep(attempt::Int, retry_config, provider)
+function _retry_delay(attempt::Int, retry_config, provider; rng_val::Union{Nothing,Float64} = nothing)
     if retry_config !== nothing
         raw = retry_config.base_delay_s * retry_config.multiplier^(attempt - 1)
-        factor = retry_config.jitter ? (0.75 + rand() * 0.25) : 1.0
-        sleep(clamp(raw * factor, 0.0, retry_config.max_delay_s))
+        u = rng_val === nothing ? rand() : rng_val
+        factor = retry_config.jitter ? (0.75 + u * 0.25) : 1.0
+        return clamp(raw * factor, 0.0, retry_config.max_delay_s)
     else
-        sleep(_provider_retry_base(provider) * 2.0^(attempt - 1))
+        return _provider_retry_base(provider) * 2.0^(attempt - 1)
     end
+end
+
+function _retry_sleep(attempt::Int, retry_config, provider)
+    sleep(_retry_delay(attempt, retry_config, provider))
+    return nothing
 end

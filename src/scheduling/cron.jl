@@ -303,6 +303,7 @@ function _schedule_to_dict(s::CronSchedule)
 end
 
 function _job_to_dict(job::CronJob)
+    last_fired = job.last_fired_at
     Dict{String,Any}(
         "id" => string(job.id),
         "label" => job.label,
@@ -313,7 +314,7 @@ function _job_to_dict(job::CronJob)
         "chat_id" => job.chat_id,
         "created_at" => Dates.format(job.created_at, dateformat"yyyy-mm-ddTHH:MM:SS"),
         "last_fired_at" =>
-            job.last_fired_at === nothing ? nothing : Dates.format(job.last_fired_at, dateformat"yyyy-mm-ddTHH:MM:SS"),
+            last_fired === nothing ? nothing : Dates.format(last_fired, dateformat"yyyy-mm-ddTHH:MM:SS"),
         "fire_count" => job.fire_count,
         "enabled" => job.enabled,
         "once" => job.once,

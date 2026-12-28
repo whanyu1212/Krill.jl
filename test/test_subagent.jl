@@ -40,6 +40,17 @@ function make_test_manager(;
     msgs
 end
 
+if !@isdefined(wait_until)
+    function wait_until(pred::Function; timeout_s::Real = 5.0, interval_s::Real = 0.005)
+        deadline = time() + Float64(timeout_s)
+        while time() < deadline
+            pred() && return true
+            sleep(interval_s)
+        end
+        return pred()
+    end
+end
+
 """Wait for a SubagentTask to finish (up to timeout_s seconds)."""
 function wait_for_task(mgr::SubagentManager, task_id::String; timeout_s::Float64 = 10.0)
     deadline = time() + timeout_s
@@ -47,7 +58,7 @@ function wait_for_task(mgr::SubagentManager, task_id::String; timeout_s::Float64
         st = get(mgr.tasks, task_id, nothing)
         st === nothing && return nothing
         st.status !== :running && return st
-        sleep(0.05)
+        sleep(0.005)
     end
     return get(mgr.tasks, task_id, nothing)
 end
@@ -142,8 +153,7 @@ end
         @test st.finished_at !== nothing
 
         # Wait for announcement
-        sleep(0.3)
-        @test !isempty(published)
+        @test wait_until(() -> !isempty(published))
         announced = published[end]
         @test announced.channel === :test
         @test announced.session_key == "sess1"
@@ -272,9 +282,10 @@ end
 
 @testset "Concurrent limit" begin
     @testset "respects max_concurrent with fast tasks" begin
-        # Use an atomic counter to track peak concurrency
+        # Use an atomic counter + Base.Event gate instead of fixed sleeps
         active = Threads.Atomic{Int}(0)
         peak = Threads.Atomic{Int}(0)
+        release = Base.Event()
 
         mgr, _ = make_test_manager(
             max_concurrent = 2,
@@ -287,7 +298,7 @@ end
                     current <= old_peak && break
                     Threads.atomic_cas!(peak, old_peak, current)
                 end
-                sleep(2.0)  # Long enough to still be running when 3rd spawn is attempted
+                wait(release)
                 Threads.atomic_sub!(active, 1)
                 return (text = "done", usage = nothing)
             end,
@@ -295,13 +306,14 @@ end
 
         spawn_subagent!(mgr, "task 1"; origin_session_key = "s", origin_chat_id = "c")
         spawn_subagent!(mgr, "task 2"; origin_session_key = "s", origin_chat_id = "c")
-        sleep(0.2)
+        @test wait_until(() -> active[] == 2)
 
         # Third should be rejected while 2 are running
         result = spawn_subagent!(mgr, "task 3"; origin_session_key = "s", origin_chat_id = "c")
         @test contains(result, "maximum concurrent limit")
 
-        # Wait for existing tasks to finish
+        # Release and wait for existing tasks to finish
+        notify(release)
         for (tid, _) in mgr.tasks
             wait_for_task(mgr, tid)
         end
@@ -369,7 +381,7 @@ end
 
         task_id = first(keys(mgr.tasks))
         wait_for_task(mgr, task_id)
-        sleep(0.2)
+        @test wait_until(() -> !isempty(published))
     end
 
     @testset "spawn tool requires task" begin
@@ -399,7 +411,6 @@ end
         dispatch_tool(registry, "spawn", Dict{String,Any}("task" => "hello"))
         task_id = first(keys(mgr.tasks))
         wait_for_task(mgr, task_id)
-        sleep(0.2)
 
         result = dispatch_tool(registry, "spawn_list", Dict{String,Any}())
         @test !contains(result, "No subagent tasks")
@@ -557,7 +568,7 @@ end
         )
         task_id = first(keys(mgr.tasks))
         wait_for_task(mgr, task_id)
-        sleep(0.3)
+        @test wait_until(() -> !isempty(published))
 
         @test length(published) >= 1
         msg = published[end]
@@ -585,7 +596,7 @@ end
         )
         task_id = first(keys(mgr.tasks))
         wait_for_task(mgr, task_id)
-        sleep(0.3)
+        @test wait_until(() -> !isempty(published))
 
         @test length(published) >= 1
         msg = published[end]
@@ -663,9 +674,11 @@ end
 
     @testset "concurrent limit enforced under rapid spawning" begin
         barrier = Threads.Event()
+        started = Threads.Atomic{Int}(0)
         mgr, _ = make_test_manager(
             max_concurrent = 3,
             processor_factory = () -> (msg, hist) -> begin
+                Threads.atomic_add!(started, 1)
                 wait(barrier)  # block until released
                 return (text = "ok", usage = nothing)
             end,
@@ -675,7 +688,7 @@ end
         for i in 1:3
             spawn_subagent!(mgr, "blocking $i"; origin_session_key = "s", origin_chat_id = "c")
         end
-        sleep(0.1)  # let them start
+        @test wait_until(() -> started[] == 3)
 
         # 4th should be rejected
         result = spawn_subagent!(mgr, "rejected"; origin_session_key = "s", origin_chat_id = "c")

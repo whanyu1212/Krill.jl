@@ -72,7 +72,7 @@
         )
 
         start!(runtime)
-        sleep(0.35)
+        @test wait_until(() -> captured_payload[] !== nothing)
         shutdown!(runtime)
 
         payload = captured_payload[]
@@ -166,7 +166,7 @@
         )
 
         start!(runtime)
-        sleep(0.35)
+        @test wait_until(() -> captured_payload[] !== nothing)
         shutdown!(runtime)
 
         payload = captured_payload[]

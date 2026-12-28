@@ -106,7 +106,7 @@ Register `sender` as the delivery function for `channel`.
 `sender` will be called with a single [`OutboundMessage`](@ref) argument.
 Overwrites any previously registered sender for the same channel.
 """
-function register_sender!(manager::ChannelManagerState, channel::Symbol, sender::Function)
+function register_sender!(manager::ChannelManagerState, channel::Symbol, @nospecialize(sender::Function))
     manager.senders[channel] = sender
     return manager
 end
@@ -211,15 +211,16 @@ function _record_dead_letter!(manager::ChannelManagerState, msg::OutboundMessage
     push!(manager.dead_letters, entry)
 
     # Persist to disk if configured
-    if manager.dead_letter_path !== nothing
+    dl_path = manager.dead_letter_path
+    if dl_path !== nothing
         try
-            dir = dirname(manager.dead_letter_path)
+            dir = dirname(dl_path)
             isempty(dir) || mkpath(dir)
-            open(manager.dead_letter_path, "a") do io
+            open(dl_path, "a") do io
                 println(io, JSON3.write(entry))
             end
         catch e
-            @warn "failed to persist dead letter" path=manager.dead_letter_path exception=(e, catch_backtrace())
+            @warn "failed to persist dead letter" path=dl_path exception=(e, catch_backtrace())
         end
     end
     return nothing

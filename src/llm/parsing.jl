@@ -961,6 +961,8 @@ function _parse_and_build_response(provider::AbstractLLMProvider, body::Abstract
     catch e
         throw(OpenAIAPIError(endpoint_label, "Invalid JSON response: $(sprint(showerror, e))", 0, false))
     end
+    parsed isa AbstractDict ||
+        throw(OpenAIAPIError(endpoint_label, "Expected JSON object response from provider", 0, false))
     return LLMResponse(
         _extract_text(provider, parsed),
         _extract_response_usage(provider, parsed),
@@ -1020,16 +1022,19 @@ function _parse_codex_sse_response(body::AbstractString, endpoint_label::String)
         catch e
             throw(OpenAIAPIError(endpoint_label, "Invalid JSON response: $(sprint(showerror, e))", 0, false))
         end
+        parsed isa AbstractDict ||
+            throw(OpenAIAPIError(endpoint_label, "Expected JSON object response from Codex backend", 0, false))
         if haskey(parsed, :error) && parsed[:error] !== nothing
             msg = _extract_error_description(trimmed, "Codex backend error")
             throw(OpenAIAPIError(endpoint_label, msg, 0, false))
         end
+        raw_id = haskey(parsed, :id) ? parsed[:id] : nothing
         return LLMResponse(
             _extract_output_text(parsed),
             _extract_usage(parsed),
             parsed,
             _extract_responses_tool_calls(parsed),
-            haskey(parsed, :id) ? String(parsed[:id]) : nothing,
+            raw_id isa AbstractString ? String(raw_id) : nothing,
         )
     end
 
@@ -1198,9 +1203,9 @@ function _parse_codex_sse_response(body::AbstractString, endpoint_label::String)
 
     # Extract from completed_response if present, then backfill from completed streamed items
     parsed_completed = completed_response === nothing ? nothing : JSON3.read(JSON3.write(completed_response))
-    usage = parsed_completed === nothing ? nothing : _extract_usage(parsed_completed)
-    text = parsed_completed === nothing ? "" : _extract_output_text(parsed_completed)
-    tool_calls = parsed_completed === nothing ? LLMToolCall[] : _extract_responses_tool_calls(parsed_completed)
+    usage = parsed_completed isa AbstractDict ? _extract_usage(parsed_completed) : nothing
+    text = parsed_completed isa AbstractDict ? _extract_output_text(parsed_completed) : ""
+    tool_calls = parsed_completed isa AbstractDict ? _extract_responses_tool_calls(parsed_completed) : LLMToolCall[]
 
     # Backfill text from done_items or accumulated text_deltas when completed output was empty or missing
     if isempty(text)

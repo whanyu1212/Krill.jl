@@ -329,11 +329,14 @@ function bm25_search(
     # Sort descending by BM25 score, breaking ties by recency (newer first) then doc id
     sort!(
         results;
-        by = r -> (
-            -r.score,
-            r.doc.timestamp === nothing ? typemax(Int64) : -Dates.value(r.doc.timestamp),
-            r.doc.id,
-        ),
+        by = r -> begin
+            ts = r.doc.timestamp
+            (
+                -r.score,
+                ts === nothing ? typemax(Int64) : -Dates.value(ts),
+                r.doc.id,
+            )
+        end,
     )
 
     return length(results) > top_k ? results[1:top_k] : results
@@ -447,10 +450,13 @@ function compute_embeddings(
         resp = request("POST", url, headers, body)
         resp.status == 200 || error("embedding request failed with HTTP $(resp.status): $(String(resp.body))")
         parsed = JSON3.read(String(resp.body))
-        data = parsed[:data]
+        parsed isa AbstractDict || error("embedding response is not a JSON object")
+        data = get(parsed, :data, nothing)
+        data isa AbstractVector || error("embedding response missing data array")
         # OpenAI returns items with :index and :embedding
         indexed = Vector{Tuple{Int,Vector{Float64}}}()
         for item in data
+            item isa AbstractDict || continue
             idx = Int(get(item, :index, length(indexed)))
             vec = Float64[Float64(x) for x in item[:embedding]]
             push!(indexed, (idx, vec))
@@ -478,8 +484,12 @@ function compute_embeddings(
         resp = request("POST", url, headers, body)
         resp.status == 200 || error("Gemini embedding request failed with HTTP $(resp.status): $(String(resp.body))")
         parsed = JSON3.read(String(resp.body))
+        parsed isa AbstractDict || error("Gemini embedding response is not a JSON object")
+        embeddings = get(parsed, :embeddings, nothing)
+        embeddings isa AbstractVector || error("Gemini embedding response missing embeddings array")
         out = Vector{Float64}[]
-        for emb in parsed[:embeddings]
+        for emb in embeddings
+            emb isa AbstractDict || continue
             push!(out, Float64[Float64(x) for x in emb[:values]])
         end
         return out
@@ -509,8 +519,11 @@ function make_cached_embedder(;
     if isfile(cpath)
         try
             parsed = JSON3.read(read(cpath, String))
-            for (k, v) in pairs(parsed)
-                cache[String(k)] = Float64[Float64(x) for x in v]
+            if parsed isa AbstractDict
+                for (k, v) in pairs(parsed)
+                    v isa AbstractVector || continue
+                    cache[String(k)] = Float64[Float64(x) for x in v]
+                end
             end
         catch e
             @debug "Failed to load embedding cache, starting fresh" path=cpath exception=e
@@ -566,6 +579,41 @@ end
 # Markdown chunking (with line numbers and heading context)
 # ---------------------------------------------------------------------------
 
+function _flush_markdown_chunk!(
+    docs::Vector{BM25Document},
+    buf_lines::Vector{String},
+    source::String,
+    source_type::Symbol,
+    current_heading::String,
+    chunk_start::Int,
+    chunk_end::Int,
+    chunk_num::Int,
+)::Int
+    body = String(strip(join(buf_lines, "\n")))
+    empty!(buf_lines)
+    isempty(body) && return chunk_num
+    next_num = chunk_num + 1
+    full_text = if !isempty(current_heading) && !startswith(body, "#")
+        current_heading * "\n" * body
+    else
+        body
+    end
+    id = "$(source)#L$(chunk_start)-L$(chunk_end)"
+    push!(
+        docs,
+        BM25Document(
+            id,
+            full_text;
+            source = source,
+            source_type = source_type,
+            line_start = chunk_start,
+            line_end = chunk_end,
+            metadata = Dict{String,Any}("heading" => current_heading, "chunk" => next_num),
+        ),
+    )
+    return next_num
+end
+
 """
     chunk_markdown(content; source, source_type=:memory, max_chunk_chars=1_200) -> Vector{BM25Document}
 
@@ -582,6 +630,7 @@ function chunk_markdown(
     text = String(content)
     isempty(strip(text)) && return BM25Document[]
 
+    src = String(source)
     lines = split(text, '\n')
     docs = BM25Document[]
 
@@ -591,39 +640,15 @@ function chunk_markdown(
     chunk_end = 0
     chunk_num = 0
 
-    function flush_chunk!()
-        body = strip(join(buf_lines, "\n"))
-        empty!(buf_lines)
-        isempty(body) && return nothing
-        chunk_num += 1
-        full_text = if !isempty(current_heading) && !startswith(body, "#")
-            current_heading * "\n" * body
-        else
-            body
-        end
-        id = "$(source)#L$(chunk_start)-L$(chunk_end)"
-        push!(
-            docs,
-            BM25Document(
-                id,
-                full_text;
-                source = source,
-                source_type = source_type,
-                line_start = chunk_start,
-                line_end = chunk_end,
-                metadata = Dict{String,Any}("heading" => current_heading, "chunk" => chunk_num),
-            ),
-        )
-        return nothing
-    end
-
     for (ln, raw_line) in enumerate(lines)
         line = String(raw_line)
-        is_heading = !isempty(match(r"^\s{0,3}#{1,6}\s+", line) === nothing ? "" : "x")
+        is_heading = occursin(r"^\s{0,3}#{1,6}\s+", line)
 
         if is_heading
-            flush_chunk!()
-            current_heading = strip(line)
+            chunk_num = _flush_markdown_chunk!(
+                docs, buf_lines, src, source_type, current_heading, chunk_start, chunk_end, chunk_num,
+            )
+            current_heading = String(strip(line))
             chunk_start = ln
             chunk_end = ln
             push!(buf_lines, line)
@@ -637,7 +662,9 @@ function chunk_markdown(
 
         projected_len = sum(length, buf_lines; init = 0) + length(buf_lines) + length(line)
         if !isempty(buf_lines) && projected_len > max_chunk_chars
-            flush_chunk!()
+            chunk_num = _flush_markdown_chunk!(
+                docs, buf_lines, src, source_type, current_heading, chunk_start, chunk_end, chunk_num,
+            )
             isempty(strip(line)) && continue
             chunk_start = ln
         end
@@ -645,7 +672,7 @@ function chunk_markdown(
         push!(buf_lines, line)
         chunk_end = ln
     end
-    flush_chunk!()
+    _flush_markdown_chunk!(docs, buf_lines, src, source_type, current_heading, chunk_start, chunk_end, chunk_num)
 
     return docs
 end

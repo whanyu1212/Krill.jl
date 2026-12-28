@@ -112,8 +112,8 @@ uuid = "ac6e5ff7-fb65-4e79-a425-ec3bc9c03011"
 version = "1.12.0"
 
 [[deps.Krill]]
-deps = ["Base64", "Dates", "HTTP", "JSON3", "Sockets", "TOML", "UUIDs"]
-path = "/Volumes/Expansion/Krill.jl"
+deps = ["Base64", "Dates", "HTTP", "JSON3", "SHA", "Sockets", "TOML", "UUIDs"]
+path = ".."
 uuid = "107fffb1-4853-4b1a-a40b-08a16bb6861b"
 version = "1.0.0-DEV"
 

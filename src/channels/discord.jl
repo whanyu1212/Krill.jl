@@ -86,8 +86,9 @@ function _api_call(
     if response.status < 200 || response.status >= 300
         description = try
             parsed = JSON3.read(String(response.body))
-            msg = get(parsed, :message, "HTTP $(response.status)")
-            String(msg)
+            msg =
+                parsed isa AbstractDict ? get(parsed, :message, "HTTP $(response.status)") : "HTTP $(response.status)"
+            string(msg)
         catch e
             @debug "Failed to parse Discord error response" exception=e
             "HTTP status $(response.status)"
@@ -288,7 +289,9 @@ function discord_send_file(
     if response.status < 200 || response.status >= 300
         description = try
             parsed = JSON3.read(String(response.body))
-            String(get(parsed, :message, "HTTP $(response.status)"))
+            msg =
+                parsed isa AbstractDict ? get(parsed, :message, "HTTP $(response.status)") : "HTTP $(response.status)"
+            string(msg)
         catch _
             "HTTP status $(response.status)"
         end

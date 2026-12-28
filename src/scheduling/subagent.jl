@@ -258,7 +258,7 @@ function cancel_subagents!(mgr::SubagentManager, session_key::AbstractString)
         jt = st.julia_task
         if jt !== nothing && !istaskdone(jt)
             try
-                Base.throwto(jt, InterruptException())
+                schedule(jt, InterruptException(); error = true)
                 cancelled += 1
             catch _
             end
@@ -419,8 +419,9 @@ function _spawn_list_impl(mgr::SubagentManager, ::Dict{String,Any})
 
     lines = String[]
     for st in sort(tasks; by = t -> t.started_at)
-        elapsed = if st.finished_at !== nothing
-            "$(round(Int, Dates.value(st.finished_at - st.started_at) / 1000))s"
+        finished = st.finished_at
+        elapsed = if finished !== nothing
+            "$(round(Int, Dates.value(finished - st.started_at) / 1000))s"
         else
             "$(round(Int, Dates.value(now(UTC) - st.started_at) / 1000))s (running)"
         end
@@ -442,7 +443,7 @@ function _spawn_cancel_impl(mgr::SubagentManager, args::Dict{String,Any})
     jt = st.julia_task
     if jt !== nothing && !istaskdone(jt)
         try
-            Base.throwto(jt, InterruptException())
+            schedule(jt, InterruptException(); error = true)
         catch _
             return "Failed to cancel subagent '$(st.label)'."
         end
@@ -457,7 +458,7 @@ end
 function _truncate(s::AbstractString, max::Int)
     str = String(s)
     length(str) <= max && return str
-    return str[1:max] * "..."
+    return first(str, max) * "..."
 end
 
 # Import register_tool! from Tools

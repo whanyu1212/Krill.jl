@@ -349,4 +349,6 @@ export # ─── Submodules ───
     get_cfg, make_provider, provider_tools, provider_include_fields,
     make_mcp_servers, build_channels
 
+include("precompile.jl")
+
 end

@@ -40,3 +40,18 @@ jobs:
       - uses: julia-actions/julia-format@v4
         with:
           version: "2"
+
+  jet:
+    name: JET Static Analysis
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: "1.12"
+
+      - uses: julia-actions/cache@v2
+
+      - name: Run JET report_package
+        run: bash scripts/test_jet.sh

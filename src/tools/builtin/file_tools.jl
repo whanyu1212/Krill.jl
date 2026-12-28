@@ -248,8 +248,8 @@ end
 
 function _glob_match(pattern::AbstractString, name::AbstractString)::Bool
     # Simple glob: * matches anything, ? matches one char
-    regex_str = replace(replace(replace(pattern, "." => "\\."), "*" => ".*"), "?" => ".")
-    return occursin(Regex("^" * regex_str * "\$"), name)
+    regex_str = replace(string(pattern), "." => "\\.", "*" => ".*", "?" => ".")
+    return occursin(Regex("^$(regex_str)\$"), name)
 end
 
 function _list_dir_impl(

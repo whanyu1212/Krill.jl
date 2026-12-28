@@ -4,7 +4,7 @@
 Call a nullable callback safely. Returns `default` if `fn` is nothing or throws.
 Logs a warning with `label` on failure.
 """
-function _safe_call(fn, label::String, default, args...)
+function _safe_call(@nospecialize(fn), label::String, default, args...)
     fn === nothing && return default
     try
         return fn(args...)
@@ -156,7 +156,7 @@ function _execute_tool_calls(
         else
             # Check tool result cache
             cache_key = tool_cache === nothing ? nothing : hash((call.name, call.arguments))
-            cached = cache_key === nothing ? nothing : get(tool_cache, cache_key, nothing)
+            cached = (tool_cache !== nothing && cache_key !== nothing) ? get(tool_cache, cache_key, nothing) : nothing
 
             if cached !== nothing
                 result_text, is_error = cached
@@ -224,7 +224,7 @@ function _execute_tool_calls(
                 )
 
                 # Store in cache
-                if cache_key !== nothing
+                if tool_cache !== nothing && cache_key !== nothing
                     tool_cache[cache_key] = (result_text, is_error)
                 end
             end

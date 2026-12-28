@@ -87,7 +87,7 @@ function _codex_token_needs_refresh(access_token::AbstractString; now_s::Real = 
 end
 
 function _nonempty_string_or_nothing(v)
-    v === nothing && return nothing
+    v isa AbstractString || return nothing
     s = strip(String(v))
     return isempty(s) ? nothing : String(s)
 end

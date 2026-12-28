@@ -37,13 +37,21 @@ function make_manager(hub = make_hub(); kwargs...)
     ChannelManagerState(hub; kwargs...)
 end
 
-function wait_for_dispatch(mgr; timeout_s = 5.0)
-    t0 = time()
-    while time() - t0 < timeout_s
+if !@isdefined(wait_until)
+    function wait_until(pred::Function; timeout_s::Real = 5.0, interval_s::Real = 0.005)
+        deadline = time() + Float64(timeout_s)
+        while time() < deadline
+            pred() && return true
+            sleep(interval_s)
+        end
+        return pred()
+    end
+end
+
+function wait_for_dispatch(mgr; count::Int = 1, timeout_s = 5.0)
+    wait_until(; timeout_s = timeout_s) do
         stats = dispatch_stats(mgr)
-        total = stats["delivered"] + stats["failed"] + stats["dropped"]
-        total > 0 && return stats
-        sleep(0.01)
+        stats["delivered"] + stats["failed"] + stats["dropped"] >= count
     end
     return dispatch_stats(mgr)
 end
@@ -162,7 +170,7 @@ end
 
         msg = make_msg()
         publish_outbound!(hub, msg)
-        sleep(0.3)
+        @test wait_until(() -> !isempty(events))
         stop_dispatch!(mgr)
 
         @test length(events) >= 1
@@ -189,7 +197,7 @@ end
         # No sender registered for :test
         start_dispatch!(mgr)
         publish_outbound!(hub, make_msg())
-        sleep(0.3)
+        @test wait_until(() -> !isempty(events))
         stop_dispatch!(mgr)
 
         @test length(events) >= 1
@@ -212,7 +220,7 @@ end
         start_dispatch!(mgr)
 
         publish_outbound!(hub, make_msg(delivery_policy = DeliveryPolicy(max_retries = 0, timeout_ms = 0)))
-        sleep(0.3)
+        @test wait_until(() -> !isempty(events))
         stop_dispatch!(mgr)
 
         @test length(events) >= 1
@@ -244,7 +252,7 @@ end
             delivery_policy = DeliveryPolicy(max_retries = 0, timeout_ms = 100, drop_if_late = true),
         )
         publish_outbound!(hub, old_msg)
-        sleep(0.3)
+        @test wait_until(() -> !isempty(events))
         stop_dispatch!(mgr)
 
         @test length(events) >= 1
@@ -265,7 +273,7 @@ end
         start_dispatch!(mgr)
         msg = make_msg(correlation_id = uuid4())
         publish_outbound!(hub, msg)
-        sleep(0.3)
+        @test wait_until(() -> !isempty(dead_letters(mgr)))
         stop_dispatch!(mgr)
 
         dl = dead_letters(mgr)
@@ -287,7 +295,7 @@ end
         register_sender!(mgr, :test, msg -> error("kaboom"))
         start_dispatch!(mgr)
         publish_outbound!(hub, make_msg(delivery_policy = DeliveryPolicy(max_retries = 0, timeout_ms = 0)))
-        sleep(0.3)
+        @test wait_until(() -> !isempty(dead_letters(mgr)))
         stop_dispatch!(mgr)
 
         dl = dead_letters(mgr)
@@ -309,7 +317,7 @@ end
         # No sender registered → generates dead letter → should write to file
         start_dispatch!(mgr)
         publish_outbound!(hub, make_msg())
-        sleep(0.3)
+        @test wait_until(() -> isfile(dl_path) && !isempty(readlines(dl_path)))
         stop_dispatch!(mgr)
 
         @test isfile(dl_path)
@@ -330,7 +338,7 @@ end
         start_dispatch!(mgr)
         publish_outbound!(hub, make_msg(text = "first"))
         publish_outbound!(hub, make_msg(text = "second"))
-        sleep(0.5)
+        @test wait_until(() -> isfile(dl_path) && length(readlines(dl_path)) >= 2)
         stop_dispatch!(mgr)
 
         @test isfile(dl_path)
@@ -350,7 +358,7 @@ end
         start_dispatch!(mgr)
         publish_outbound!(hub, make_msg())
         publish_outbound!(hub, make_msg())
-        sleep(0.3)
+        wait_for_dispatch(mgr; count = 2)
         stop_dispatch!(mgr)
 
         stats = dispatch_stats(mgr)
@@ -368,7 +376,7 @@ end
 
         start_dispatch!(mgr)
         publish_outbound!(hub, make_msg(delivery_policy = DeliveryPolicy(max_retries = 0, timeout_ms = 0)))
-        sleep(0.3)
+        wait_for_dispatch(mgr; count = 1)
         stop_dispatch!(mgr)
 
         stats = dispatch_stats(mgr)
@@ -382,7 +390,7 @@ end
 
         start_dispatch!(mgr)
         publish_outbound!(hub, make_msg())
-        sleep(0.3)
+        wait_for_dispatch(mgr; count = 1)
         stop_dispatch!(mgr)
 
         stats = dispatch_stats(mgr)
@@ -409,7 +417,7 @@ end
 
         start_dispatch!(mgr)
         publish_outbound!(hub, make_msg(delivery_policy = DeliveryPolicy(max_retries = 2, timeout_ms = 0)))
-        sleep(2.0)  # allow time for retry backoff
+        @test wait_until(() -> !isempty(events); timeout_s = 5.0)
         stop_dispatch!(mgr)
 
         @test attempt_count[] >= 2
@@ -434,7 +442,7 @@ end
 
         start_dispatch!(mgr)
         publish_outbound!(hub, make_msg(delivery_policy = DeliveryPolicy(max_retries = 3, timeout_ms = 0)))
-        sleep(0.5)
+        wait_for_dispatch(mgr; count = 1)
         stop_dispatch!(mgr)
 
         # Should only attempt once since ErrorException is not retriable
@@ -466,7 +474,7 @@ end
         publish_outbound!(hub, mid)
 
         start_dispatch!(mgr)
-        sleep(0.3)
+        @test wait_until(() -> length(delivered) >= 3)
         stop_dispatch!(mgr)
 
         @test length(delivered) == 3
@@ -488,7 +496,7 @@ end
         # No sender → will produce dead letter with correlation_id
         start_dispatch!(mgr)
         publish_outbound!(hub, make_msg(correlation_id = cid))
-        sleep(0.3)
+        @test wait_until(() -> !isempty(events))
         stop_dispatch!(mgr)
 
         @test length(events) >= 1
@@ -506,7 +514,7 @@ end
 
         start_dispatch!(mgr)
         publish_outbound!(hub, make_msg(correlation_id = nothing))
-        sleep(0.3)
+        @test wait_until(() -> !isempty(events))
         stop_dispatch!(mgr)
 
         @test length(events) >= 1
@@ -532,7 +540,7 @@ end
         start_dispatch!(mgr)
         publish_outbound!(hub, make_msg())
         publish_outbound!(hub, make_msg())
-        sleep(0.5)
+        @test wait_until(() -> call_count[] >= 2 && dispatch_stats(mgr)["delivered"] >= 2)
         stop_dispatch!(mgr)
 
         # Callback was called for both messages despite crashing
@@ -571,7 +579,7 @@ end
             hub,
             make_msg(text = "ok2", delivery_policy = DeliveryPolicy(max_retries = 0, timeout_ms = 0)),
         )
-        sleep(0.5)
+        @test wait_until(() -> length(events) >= 3)
         stop_dispatch!(mgr)
 
         stats = dispatch_stats(mgr)
@@ -591,16 +599,18 @@ end
     @testset "send timeout generates failure" begin
         hub = make_hub()
         events = DispatchEvent[]
+        release = Base.Event()
         mgr = make_manager(hub; on_dispatch = evt -> push!(events, evt))
 
         register_sender!(mgr, :test, msg -> begin
-            sleep(5.0)  # hang
+            wait(release)
         end)
 
         start_dispatch!(mgr)
-        publish_outbound!(hub, make_msg(delivery_policy = DeliveryPolicy(max_retries = 0, timeout_ms = 200)))
-        sleep(1.0)
+        publish_outbound!(hub, make_msg(delivery_policy = DeliveryPolicy(max_retries = 0, timeout_ms = 50)))
+        @test wait_until(() -> !isempty(events))
         stop_dispatch!(mgr)
+        notify(release)
 
         @test length(events) >= 1
         evt = events[1]
@@ -615,13 +625,14 @@ end
         mgr = make_manager(hub; on_dispatch = evt -> push!(events, evt))
 
         register_sender!(mgr, :test, msg -> begin
-            sleep(0.25)  # slower than 80ms timeout, then finishes delivery
+            sleep(0.12)  # slower than 50ms timeout, then finishes delivery
             Threads.atomic_add!(completed_sends, 1)
         end)
 
         start_dispatch!(mgr)
-        publish_outbound!(hub, make_msg(delivery_policy = DeliveryPolicy(max_retries = 2, timeout_ms = 80)))
-        sleep(0.6)
+        publish_outbound!(hub, make_msg(delivery_policy = DeliveryPolicy(max_retries = 2, timeout_ms = 50)))
+        @test wait_until(() -> !isempty(events) && completed_sends[] >= 1)
+        sleep(0.05)  # brief settle window to verify no retry fires
         stop_dispatch!(mgr)
 
         @test length(events) == 1
@@ -643,7 +654,7 @@ end
         start_dispatch!(mgr)
         publish_outbound!(hub, make_msg())
         publish_outbound!(hub, make_msg())
-        sleep(0.3)
+        @test wait_until(() -> length(dead_letters(mgr)) >= 2)
         stop_dispatch!(mgr)
 
         dl_before = dead_letters(mgr)
