@@ -379,14 +379,6 @@ function _process_message!(
             "user",
         )
 
-        user_turn = TurnRecord(
-            :user,
-            user_text,
-            msg.message_id,
-            nothing,
-            msg.timestamp,
-        )
-
         if before_process !== nothing
             try
                 before_process(msg, history)
@@ -449,6 +441,14 @@ function _process_message!(
             format = reply_format,
             correlation_id = msg.message_id,
             metadata = assistant_metadata,
+        )
+
+        user_turn = TurnRecord(
+            :user,
+            message_text(msg),
+            msg.message_id,
+            nothing,
+            msg.timestamp,
         )
 
         assistant_turn = TurnRecord(

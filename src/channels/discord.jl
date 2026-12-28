@@ -145,6 +145,8 @@ end
     discord_download_attachment(client, url; max_bytes=20_971_520) -> Vector{UInt8}
 
 Download raw bytes of a Discord attachment URL without sending Bot credentials to the CDN host.
+Enforces `max_bytes` before and during streaming transfer (via `HTTP.open` when using the
+default `HTTP.request` transport) so oversized attachments are never buffered in full.
 Throws `ArgumentError` if the URL scheme is invalid or the payload exceeds `max_bytes`.
 """
 function discord_download_attachment(
@@ -157,6 +159,51 @@ function discord_download_attachment(
     (startswith(u, "https://") || startswith(u, "http://")) ||
         throw(ArgumentError("Discord attachment URL must start with http:// or https://"))
     headers = Pair{String,String}["User-Agent" => "Krill.jl (https://github.com/krill-jl, 0.1)"]
+
+    if client.request === HTTP.request
+        status = 0
+        size_err = Ref{Union{Nothing,String}}(nothing)
+        buf = IOBuffer()
+        try
+            HTTP.open("GET", u, headers; status_exception = false, retry = false) do io
+                resp = HTTP.startread(io)
+                status = Int(resp.status)
+                if status < 200 || status >= 300
+                    return nothing
+                end
+                cl_str = strip(String(HTTP.header(resp, "Content-Length", "")))
+                if !isempty(cl_str)
+                    cl = tryparse(Int, cl_str)
+                    if cl !== nothing && cl > max_bytes
+                        size_err[] = "Discord attachment Content-Length $(cl) exceeds max_bytes=$(max_bytes)"
+                        close(io.stream)
+                        return nothing
+                    end
+                end
+                total = 0
+                while !eof(io)
+                    chunk = readavailable(io)
+                    isempty(chunk) && continue
+                    total += length(chunk)
+                    if total > max_bytes
+                        size_err[] = "Discord attachment exceeds max_bytes=$(max_bytes) while downloading"
+                        close(io.stream)
+                        return nothing
+                    end
+                    write(buf, chunk)
+                end
+                return nothing
+            end
+        catch e
+            size_err[] === nothing && rethrow()
+        end
+        size_err[] === nothing || throw(ArgumentError(size_err[]))
+        if status < 200 || status >= 300
+            throw(DiscordAPIError("GET attachment", "HTTP status $(status)", status))
+        end
+        return take!(buf)
+    end
+
     response = try
         client.request("GET", u, headers, UInt8[])
     catch e
@@ -168,6 +215,13 @@ function discord_download_attachment(
     end
     if response.status < 200 || response.status >= 300
         throw(DiscordAPIError("GET attachment", "HTTP status $(response.status)", Int(response.status)))
+    end
+    cl_str = strip(String(HTTP.header(response, "Content-Length", "")))
+    if !isempty(cl_str)
+        cl = tryparse(Int, cl_str)
+        if cl !== nothing && cl > max_bytes
+            throw(ArgumentError("Discord attachment Content-Length $(cl) exceeds max_bytes=$(max_bytes)"))
+        end
     end
     bytes = Vector{UInt8}(response.body)
     if length(bytes) > max_bytes
@@ -884,14 +938,40 @@ function edit_direct(ch::DiscordChannel, chat_id, message_id, text::AbstractStri
     return discord_edit_message(ch.client, string(chat_id), string(message_id), String(text))
 end
 
+function _discord_known_attachment_sizes(raw)
+    sizes = Dict{String,Int}()
+    raw isa AbstractDict || return sizes
+    atts = get(raw, :attachments, get(raw, "attachments", nothing))
+    atts isa AbstractVector || return sizes
+    for att in atts
+        att isa AbstractDict || continue
+        u = get(att, :url, get(att, "url", nothing))
+        sz = get(att, :size, get(att, "size", nothing))
+        if u !== nothing && sz !== nothing
+            try
+                sizes[String(u)] = Int(sz)
+            catch _
+            end
+        end
+    end
+    return sizes
+end
+
 function hydrate_media(ch::DiscordChannel, msg::InboundMessage; max_bytes::Int = 20 * 1024 * 1024)
     has_unhydrated = any(p -> p isa BinaryPart && p.bytes === nothing && p.url !== nothing, msg.content_parts)
     has_unhydrated || return msg
 
+    known_sizes = _discord_known_attachment_sizes(msg.raw)
     new_parts = ContentPart[]
     changed = false
     for part in msg.content_parts
         if part isa BinaryPart && part.bytes === nothing && part.url !== nothing
+            known_sz = get(known_sizes, part.url, nothing)
+            if known_sz !== nothing && known_sz > max_bytes
+                @warn "Skipping oversized Discord media attachment" url=part.url size=known_sz max_bytes=max_bytes
+                push!(new_parts, part)
+                continue
+            end
             bytes = try
                 discord_download_attachment(ch.client, part.url; max_bytes = max_bytes)
             catch err

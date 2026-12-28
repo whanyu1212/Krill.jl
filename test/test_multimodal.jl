@@ -726,4 +726,272 @@ end
             @test any(c -> c.endpoint == "sendMessage" && occursin("Heard your voice note!", c.body), tg_sent)
         end
     end
+
+    @testset "Voice transcript is persisted in SessionStore history for follow-up turns" begin
+        fake_ogg = UInt8[0x4F, 0x67, 0x67, 0x53]
+        mock_tg = function (method, url, headers, body)
+            endpoint = last(split(url, '/'))
+            if endpoint == "getUpdates"
+                sleep(0.05)
+                return HTTP.Response(200, JSON3.write(Dict("ok" => true, "result" => Any[])))
+            elseif endpoint == "getFile"
+                return HTTP.Response(
+                    200,
+                    JSON3.write(
+                        Dict("ok" => true, "result" => Dict("file_id" => "v_hist", "file_path" => "voice/h.ogg")),
+                    ),
+                )
+            elseif occursin("/file/bot", url)
+                return HTTP.Response(200, fake_ogg)
+            elseif endpoint == "sendChatAction"
+                return HTTP.Response(200, JSON3.write(Dict("ok" => true, "result" => true)))
+            else
+                return HTTP.Response(200, JSON3.write(Dict("ok" => true, "result" => Dict("message_id" => 802))))
+            end
+        end
+        mock_oai = function (method, url, headers, body)
+            if endswith(url, "/audio/transcriptions")
+                return HTTP.Response(200, JSON3.write(Dict("text" => "my favorite coffee is flat white")))
+            end
+            return HTTP.Response(
+                200,
+                JSON3.write(
+                    Dict(
+                        "id" => "resp_h1",
+                        "output" => Any[
+                            Dict(
+                            "type" => "message",
+                            "content" => Any[Dict("type" => "output_text", "text" => "Noted!")],
+                        ),
+                        ],
+                    ),
+                ),
+            )
+        end
+
+        mktempdir() do dir
+            ch = TelegramChannel(TelegramClient("tok"; request = mock_tg); allow_from = ["*"])
+            provider = OpenAIProvider(api_key = "sk-h", request = mock_oai, max_retries = 0)
+            agent = Agent(
+                provider;
+                workspace = dir,
+                data_dir = joinpath(dir, "data"),
+                enable_builtin_tools = false,
+                enable_builtin_skills = false,
+                enable_memory = false,
+                enable_cron = false,
+                enable_subagents = false,
+            )
+            rt = RuntimeState([ch], agent)
+            start!(rt)
+            try
+                voice_msg = InboundMessage(
+                    channel = :telegram,
+                    session_key = "telegram:55",
+                    user_id = "55",
+                    chat_id = "55",
+                    content_parts = ContentPart[BinaryPart("audio/ogg", "tg://file/v_hist", nothing, "voice.ogg")],
+                )
+                try_publish_inbound!(rt.hub, voice_msg)
+                deadline = time() + 8.0
+                while time() < deadline
+                    hist = load_history(rt.store, "telegram:55")
+                    length(hist) >= 2 && break
+                    sleep(0.05)
+                end
+            finally
+                shutdown!(rt)
+            end
+
+            hist = load_history(rt.store, "telegram:55")
+            @test length(hist) == 2
+            @test hist[1].role == :user
+            @test occursin("[Voice transcript]: my favorite coffee is flat white", hist[1].text)
+            @test hist[2].role == :assistant
+            @test hist[2].text == "Noted!"
+        end
+    end
+
+    @testset "Multi-channel send_file routes to invoking Discord channel when Telegram is registered first" begin
+        tg_uploads = Ref(0)
+        dc_uploads = String[]
+        mock_tg = function (method, url, headers, body)
+            endpoint = last(split(url, '/'))
+            if endpoint == "getUpdates"
+                sleep(0.05)
+                return HTTP.Response(200, JSON3.write(Dict("ok" => true, "result" => Any[])))
+            elseif endpoint == "sendChatAction"
+                return HTTP.Response(200, JSON3.write(Dict("ok" => true, "result" => true)))
+            end
+            tg_uploads[] += 1
+            return HTTP.Response(
+                400,
+                JSON3.write(Dict("ok" => false, "error_code" => 400, "description" => "wrong channel")),
+            )
+        end
+        mock_dc = function (method, url, headers, body)
+            if endswith(url, "/typing")
+                return HTTP.Response(204, "")
+            end
+            body_str = body isa AbstractString ? String(body) : String(copy(body))
+            push!(dc_uploads, body_str)
+            return HTTP.Response(200, JSON3.write(Dict("id" => "dc_ok_1")))
+        end
+
+        llm_step = Ref(0)
+        mock_oai = function (method, url, headers, body)
+            llm_step[] += 1
+            if llm_step[] == 1
+                return HTTP.Response(
+                    200,
+                    JSON3.write(
+                        Dict(
+                            "id" => "r_mc_1",
+                            "output" => Any[
+                                Dict(
+                                "type" => "function_call",
+                                "call_id" => "fc_dc_1",
+                                "name" => "send_file",
+                                "arguments" => JSON3.write(
+                                    Dict(
+                                        "chat_id" => "discord_chan_99",
+                                        "path" => "chart.png",
+                                        "caption" => "For Discord",
+                                    ),
+                                ),
+                            ),
+                            ],
+                        ),
+                    ),
+                )
+            end
+            return HTTP.Response(
+                200,
+                JSON3.write(
+                    Dict(
+                        "id" => "r_mc_2",
+                        "output" => Any[
+                            Dict(
+                            "type" => "message",
+                            "content" => Any[Dict("type" => "output_text", "text" => "Done on Discord!")],
+                        ),
+                        ],
+                    ),
+                ),
+            )
+        end
+
+        mktempdir() do dir
+            write(joinpath(dir, "chart.png"), UInt8[0x89, 0x50, 0x4E, 0x47])
+            tg_ch = TelegramChannel(
+                TelegramClient("tg_tok"; request = mock_tg);
+                poll_timeout = 0,
+                poll_interval = 0.05,
+                allow_from = ["*"],
+            )
+            dc_ch = DiscordChannel(DiscordClient("dc_tok"; request = mock_dc); allow_from = ["*"])
+            provider = OpenAIProvider(api_key = "sk-mc", request = mock_oai, max_retries = 0)
+            agent = Agent(
+                provider;
+                workspace = dir,
+                data_dir = joinpath(dir, "data"),
+                enable_builtin_tools = true,
+                enable_builtin_skills = false,
+                enable_memory = false,
+                enable_cron = false,
+                enable_subagents = false,
+            )
+            # Telegram is registered FIRST, Discord SECOND
+            rt = RuntimeState(Krill.AbstractChannel[tg_ch, dc_ch], agent)
+            # Start consumer + dispatch without opening a live Discord WebSocket gateway
+            rt.running[] = true
+            start_dispatch!(rt.manager)
+            rt.consumer_task = Threads.@spawn rt.consumer(rt.hub, rt.running)
+            try
+                dc_msg = InboundMessage(
+                    channel = :discord,
+                    session_key = "discord:dm:discord_chan_99",
+                    user_id = "u_dc",
+                    chat_id = "discord_chan_99",
+                    text = "send me chart.png",
+                )
+                try_publish_inbound!(rt.hub, dc_msg)
+                deadline = time() + 8.0
+                while time() < deadline
+                    any(s -> occursin("Done on Discord!", s), dc_uploads) && break
+                    sleep(0.05)
+                end
+            finally
+                shutdown!(rt)
+            end
+
+            @test tg_uploads[] == 0
+            @test any(s -> occursin("files[0]", s) && occursin("chart.png", s), dc_uploads)
+            @test any(s -> occursin("Done on Discord!", s), dc_uploads)
+        end
+    end
+
+    @testset "Discord attachment size enforced before fetch and during streaming HTTP.open" begin
+        # 1. Pre-fetch rejection using Discord Gateway metadata :size
+        fetch_calls = Ref(0)
+        ch = DiscordChannel(
+            DiscordClient(
+                "tok";
+                request = (m, u, h, b) -> begin
+                    fetch_calls[] += 1
+                    HTTP.Response(200, zeros(UInt8, 10))
+                end,
+            ),
+        )
+        oversized_event = Dict{Symbol,Any}(
+            :id => "m1",
+            :channel_id => "c1",
+            :author => Dict{Symbol,Any}(:id => "u1", :username => "alice"),
+            :content => "big file",
+            :attachments => Any[
+                Dict{Symbol,Any}(
+                :url => "https://cdn.discordapp.com/attachments/1/2/huge.bin",
+                :content_type => "application/octet-stream",
+                :filename => "huge.bin",
+                :size => 50_000,
+            ),
+            ],
+        )
+        msg = normalize(ch, oversized_event)
+        hydrated = hydrate_media(ch, msg; max_bytes = 1024)
+        @test fetch_calls[] == 0
+        @test hydrated.content_parts[2].bytes === nothing
+
+        # 2. Real HTTP.open streaming byte cap (Content-Length header AND chunked body overflow)
+        sock = HTTP.Sockets.listen(HTTP.Sockets.localhost, 0)
+        port = Int(HTTP.Sockets.getsockname(sock)[2])
+        server = HTTP.listen!("127.0.0.1", port; server = sock) do http::HTTP.Stream
+            target = http.message.target
+            if occursin("cl_big", target)
+                HTTP.setstatus(http, 200)
+                HTTP.setheader(http, "Content-Length" => "10000")
+                HTTP.startwrite(http)
+                write(http, zeros(UInt8, 10000))
+            elseif occursin("chunked_big", target)
+                HTTP.setstatus(http, 200)
+                HTTP.startwrite(http)
+                for _ in 1:20
+                    write(http, fill(UInt8('x'), 64))
+                end
+            else
+                HTTP.setstatus(http, 200)
+                HTTP.startwrite(http)
+                write(http, UInt8[0x01, 0x02, 0x03])
+            end
+        end
+        try
+            live_client = DiscordClient("tok")  # uses default HTTP.request -> HTTP.open path
+            base = "http://127.0.0.1:$(port)"
+            @test discord_download_attachment(live_client, "$(base)/ok"; max_bytes = 256) == UInt8[0x01, 0x02, 0x03]
+            @test_throws ArgumentError discord_download_attachment(live_client, "$(base)/cl_big"; max_bytes = 256)
+            @test_throws ArgumentError discord_download_attachment(live_client, "$(base)/chunked_big"; max_bytes = 256)
+        finally
+            close(server)
+        end
+    end
 end

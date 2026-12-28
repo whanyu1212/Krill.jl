@@ -334,11 +334,21 @@ function RuntimeState(
 
     if agent.builtin_tools.enable
         resolved_tool_registry === nothing && (resolved_tool_registry = ToolRegistry())
+        _resolve_tool_channels =
+            () -> begin
+                ctx = get(task_local_storage(), :_krill_tool_routing_context, nothing)
+                if ctx !== nothing && hasproperty(ctx, :channel)
+                    invoking = get(channel_map, ctx.channel, nothing)
+                    invoking !== nothing && return AbstractChannel[invoking]
+                end
+                return AbstractChannel[cs.channel for cs in channel_states]
+            end
+
         send_tool_message =
             (chat_id, text; disable_web_page_preview = false) -> begin
-                for cs in channel_states
+                for ch in _resolve_tool_channels()
                     try
-                        send_direct(cs.channel, chat_id, String(text);
+                        send_direct(ch, chat_id, String(text);
                             parse_mode = nothing,
                             disable_web_page_preview = Bool(disable_web_page_preview),
                         )
@@ -354,9 +364,9 @@ function RuntimeState(
 
         send_tool_media =
             (chat_id, part::BinaryPart; caption = nothing) -> begin
-                for cs in channel_states
+                for ch in _resolve_tool_channels()
                     try
-                        send_media_direct(cs.channel, chat_id, part; caption = caption)
+                        send_media_direct(ch, chat_id, part; caption = caption)
                         return nothing
                     catch e
                         e isa ErrorException && contains(e.msg, "not implemented") && continue
@@ -839,6 +849,10 @@ function RuntimeState(
 
         processor = (msg, history) -> begin
             prepared = _prepare_inbound_multimodal(msg)
+            if prepared !== msg
+                empty!(msg.content_parts)
+                append!(msg.content_parts, prepared.content_parts)
+            end
             if streaming_cfg.enable
                 try
                     return raw_processor(prepared, history)
