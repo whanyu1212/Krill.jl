@@ -17,7 +17,7 @@
 
 ---
 
-> **Work in progress** — solo project under active development. APIs may change. Only OpenAI and Gemini providers supported for now.
+> **Work in progress** — solo project under active development. APIs may change. Supports OpenAI Responses, Gemini native, ChatGPT Codex OAuth, and OpenAI-compatible endpoints (Ollama, vLLM, xAI, OpenRouter).
 
 ## Screenshots
 
@@ -36,36 +36,37 @@
 
 ## What It Does
 
-Connect an LLM to Telegram or Discord with tools, memory, scheduling, and coding agents — all from a single `krill.toml` config file.
+Connect an LLM to Telegram or Discord with live streaming, multimodal media & voice notes, BM25 memory recall, tools, scheduling, and coding agents — all from a single `krill.toml` config file.
 
 ```
-User (Telegram/Discord)
-  → Krill agent
-    → LLM (OpenAI / Gemini)
-    → Tools (file ops, web, GitHub, shell, MCP)
+User (Telegram / Discord — text, photos, PDFs, voice notes)
+  → Krill agent (media hydration + voice STT)
+    → LLM (OpenAI / Gemini / Codex OAuth / OpenAI-compat)
+    → Live SSE streaming & tool progress edits
+    → Tools (file ops, web, send_file, GitHub, shell, MCP)
     → Coding agents (Claude Code, Codex)
-    → Memory (persisted across sessions)
-    → Cron (scheduled tasks)
-    → Subagents (background work)
-  → Reply
+    → Memory (BM25 + optional RRF recall, rolling compaction, async dreaming)
+    → Cron (scheduled tasks) & Subagents (background work)
+  → Formatted reply / uploaded media
 ```
 
 ## Features
 
 | | Feature | Description |
 |:---:|---|---|
-| 💬 | **Channels** | Telegram (polling + webhook), Discord (gateway + REST) |
-| 🧠 | **LLM Providers** | OpenAI Responses API, Gemini native + OpenAI-compat |
+| 💬 | **Channels** | Telegram (polling + webhook with secret token), Discord (gateway + REST) |
+| 🧠 | **LLM Providers** | OpenAI Responses API, Gemini native, ChatGPT Codex OAuth, OpenAI-compatible (Ollama, vLLM, xAI, OpenRouter) |
+| ⚡ | **Live Streaming** | Incremental SSE edit-in-place replies with live tool-execution progress on Telegram & Discord |
+| 🎙️ | **Multimodal & Voice** | Size-capped photo/PDF/audio hydration, OpenAI/Whisper STT voice transcription, and outbound `send_file` uploads |
 | 🔍 | **Provider Search** | OpenAI web search, Gemini Google Search — with citations |
-| 🛠️ | **Local Tools** | File ops, web fetch, shell exec, GitHub CLI, Google Workspace |
+| 🛠️ | **Local Tools** | File ops, web fetch, `send_file`, shell exec, GitHub CLI, Google Workspace |
 | 👨‍💻 | **Coding Agents** | Delegate to Claude Code or Codex CLI |
 | 🔌 | **MCP** | Connect external tool servers via stdio or HTTP |
-| 💾 | **Memory** | Per-session persistent memory with LLM-driven consolidation |
+| 💾 | **Memory & Long Context** | Pure-Julia BM25 (+ optional RRF embeddings) recall tools, bounded `MEMORY.md`, tool-result clearing, rolling compaction, and async dreaming |
 | ⏰ | **Cron** | Recurring and one-shot scheduled tasks |
 | 🤖 | **Subagents** | Background tasks with full tool access |
-| 📝 | **Skills** | Markdown instruction docs — always-on or on-demand |
-| 📊 | **Context Management** | History summarization when context window fills |
-| 🏗️ | **Prompt Construction** | System prompt + bootstrap docs + skills + memory, composed per-turn |
+| 📝 | **Skills** | Markdown instruction docs — always-on or on-demand, plus validated ClawHub registry |
+| 🏗️ | **Prompt Construction** | System prompt + bootstrap docs + skills + bounded memory, composed per-turn |
 
 ## ClawHub Skill Registry
 
@@ -103,7 +104,7 @@ julia --project=. -e 'using Pkg; Pkg.instantiate()'
 
 **2.** Configure:
 ```bash
-edit krill.toml            # fill in your tokens
+edit krill.toml            # choose provider, channels, and tools
 ```
 ```bash
 # .env
@@ -114,7 +115,7 @@ OPENAI_API_KEY=your_key
 **3.** (Optional) Authenticate external integrations:
 ```bash
 claude auth login    # Claude Code
-codex auth           # Codex
+codex login          # Codex CLI & Codex OAuth provider
 gh auth login        # GitHub CLI (for GitHub tools)
 gcloud auth login    # Google Workspace CLI
 ```
@@ -149,10 +150,10 @@ KRILL_DATA_DIR=~/.krill        # where session data, memory, cron jobs are store
 ### `krill.toml`
 
 ```toml
-# LLM provider — "openai" or "gemini"
+# LLM provider — "openai", "gemini", "codex", or "openai_compat"
 [provider]
 name    = "openai"
-model   = "gpt-4o"
+model   = "gpt-5.4"
 api_key = "$OPENAI_API_KEY"
 
 # Channels — enable the ones you want
@@ -166,10 +167,31 @@ enabled    = false
 bot_token  = "$DISCORD_BOT_TOKEN"
 allow_from = ["*"]          # Discord user snowflakes, or "*" for everyone
 
-# Runtime paths
+# Runtime paths, context budget & live streaming
 [llm]
-workspace = "context"       # agent file sandbox (skills, bootstrap docs)
-data_dir  = "$KRILL_DATA_DIR"
+workspace                 = "context"
+data_dir                  = "$KRILL_DATA_DIR"
+max_context_tokens        = 64000
+stream                    = true
+stream_edit_interval_s    = 0.7
+stream_show_tool_progress = true
+
+# Memory recall, compaction & async dreaming
+[memory]
+enable_memory_tools       = true
+max_injected_lines        = 200
+max_injected_chars        = 12000
+enable_compaction         = true
+enable_tool_clearing      = true
+async_consolidation       = true
+enable_embeddings         = false
+
+# Inbound media hydration & voice note transcription
+[multimodal]
+enable_media_download      = true
+max_media_bytes            = 20971520
+enable_voice_transcription = true
+transcription_model        = "gpt-4o-mini-transcribe"
 
 # Agent identity and tool toggles
 [profile]
@@ -177,13 +199,13 @@ system_prompt = "You are a helpful assistant."
 
 [profile.tools]
 provider_builtins     = true   # provider-native web search / code interpreter
-local_builtins        = true   # file ops, web fetch, shell exec, GitHub CLI
+local_builtins        = true   # file ops, web fetch, send_file, GitHub CLI
 builtin_skills        = true   # on-demand skill docs
 memory                = true   # per-session persistent memory
-memory_consolidation  = true   # LLM-driven memory summarization
+memory_consolidation  = true   # LLM-driven async memory consolidation
 cron                  = true   # scheduled tasks
 subagents             = true   # background task delegation
-exec                  = true   # shell execution (use with caution)
+exec                  = false  # shell execution (use with caution)
 claude_code           = false  # delegate to Claude Code CLI
 claude_code_model     = "sonnet"
 codex                 = false  # delegate to Codex CLI
@@ -201,7 +223,7 @@ X-MCP-Readonly = "true"
 
 See [`krill.toml`](krill.toml) for the complete reference with all options and comments.
 
-> **Note:** For detailed configuration guides, provider setup, and deployment options, refer to the [documentation](https://whanyu1212.github.io/Krill.jl/).
+> **Note:** For detailed guides on [LLM Providers](https://whanyu1212.github.io/Krill.jl/guide/providers), [Memory & Long Context](https://whanyu1212.github.io/Krill.jl/guide/memory), [Streaming & Multimodal](https://whanyu1212.github.io/Krill.jl/guide/streaming_multimodal), and [Deployment](https://whanyu1212.github.io/Krill.jl/guide/deployment), refer to the [documentation](https://whanyu1212.github.io/Krill.jl/).
 
 ## Project Structure
 
@@ -210,39 +232,40 @@ bin/           entry point (krill.jl)
 context/       agent workspace — files, skills, persona docs
 src/
   transport/   message types, hub, dispatch, dedup
-  sessions/    session history, memory, consolidation
-  tools/       tool registry, skills, MCP, builtin tools
+  sessions/    session history, memory, BM25 search, consolidation, global memory
+  tools/       tool registry, skills, MCP, ClawHub, memory & builtin tools
   scheduling/  cron jobs, subagents
-  llm/         LLM providers, parsing, tool loop
+  llm/         LLM providers, SSE streaming, audio STT, parsing, tool loop
   channels/    Telegram, Discord implementations
   config/      config loading, .env, provider setup
+  streaming.jl live SSE edit-in-place turn preview controller
   runtime.jl   RuntimeState — wires everything together
-test/          test suite
+test/          parallel test suite
 docs/          Documenter + VitePress documentation
 ```
 
 ## Current Scope
 
-Krill is a focused tool — some things are intentionally out of scope for now, others are on the roadmap.
+Krill is a focused tool — some things are intentionally out of scope for now, others are on the [roadmap](https://whanyu1212.github.io/Krill.jl/notes/roadmap).
 
 | Area | Status | Notes |
 |---|:---:|---|
-| **Providers** | 🔜 | OpenAI and Gemini supported; Anthropic, Ollama, and local models planned |
-| **Channels** | 🔜 | Telegram and Discord; WhatsApp, Slack, voice not yet supported |
-| **Memory** | 🔜 | Per-session persistent memory; explicit "remember this" and size caps coming |
+| **Providers** | 🔜 | OpenAI, Gemini, Codex OAuth, and OpenAI-compatible (Ollama/vLLM/xAI) supported; native Anthropic Messages API planned |
+| **Channels** | 🔜 | Telegram and Discord (with streaming, media & voice notes); Slack and WhatsApp planned |
 | **MCP** | 🔧 | Custom Julia implementation — may have edge cases with non-standard servers |
-| **Telegram formatting** | 🔧 | Tables may misalign on mobile; long messages not auto-split |
-| **Images** | 🔜 | Generated image display in chat not yet supported |
-| **Deployment** | 🔜 | Cloud Run and Compute Engine tested; Julia cold starts are slow on first run |
-| **Permissions** | 🔜 | Tool access is global per-session; per-user allowlists planned |
+| **Telegram formatting** | 🔧 | Tables may misalign on mobile; long final messages (>4096 chars) not yet auto-split |
+| **Generated images** | 🔜 | OpenAI `image_generation` display in chat not yet wired |
+| **Deployment** | 🔜 | Cloud Run and Compute Engine tested; broader hosting benchmarks planned |
+| **Permissions** | 🔜 | Tool access is global per-session; named tool profiles & per-session allowlists planned |
 
 > 🔜 planned &nbsp;|&nbsp; 🔧 known quirk
 
 ## Testing
 
 ```bash
-bash scripts/test.sh                    # full suite
-KRILL_FAST_TESTS=1 bash scripts/test.sh  # fast offline tests
+bash scripts/test.sh                    # full parallel test suite
+bash scripts/test_fast.sh               # fast offline tests
+bash scripts/test_jet.sh                # JET static analysis
 ```
 
 ## Deployment

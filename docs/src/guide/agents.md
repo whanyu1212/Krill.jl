@@ -6,20 +6,21 @@ Krill's agent system has two levels: the **main agent** that handles user conver
 
 The main agent is configured via the `Agent` struct (built from `krill.toml` at startup). It owns:
 
-- An LLM provider (OpenAI or Gemini)
-- A tool registry (all registered tools)
-- Session state (history, memory, cancel scope)
+- An LLM provider (`OpenAIProvider`, `GeminiProvider`, `CodexProvider`, `OpenAICompatProvider`, or `GeminiOpenAICompatProvider` — see [LLM Providers](providers.md))
+- A tool registry (local built-ins, memory recall tools, MCP servers, skills, cron, subagents)
+- Session state (history, bounded memory, cancel scope)
+- Grouped configs (`MemoryConfig`, `StreamingConfig`, `MultimodalConfig`, `BuiltinToolsConfig`, `SkillsConfig`, `SubagentConfig`, `ClawHubConfig`, `RetryConfig`)
 - Hooks (`on_tool_call`, `on_tool_result`, `should_interrupt`, `on_turn_start`, `on_turn_end`)
 
-Each inbound message is processed as a **turn**: load history, call LLM, run tool loop (up to `max_tool_iterations`), save history, send response. Turns are FIFO within a session but concurrent across sessions.
+Each inbound message is processed as a **turn**: hydrate inbound media/voice notes, load history and bounded memory, call the LLM (streaming SSE deltas and live tool progress when enabled), run the tool loop (up to `max_tool_iterations`), persist history, trigger background memory consolidation, and finalize the reply. Turns are FIFO within a session but concurrent across sessions.
 
 ### Tool Loop
 
-The core agentic loop in `tool_loop.jl`:
+The core agentic loop in `src/llm/tool_loop.jl`:
 
-1. Call the LLM with the current message + history + tools
+1. Call the LLM with the current message + compacted history + tools (optionally streaming text deltas to `LiveTurnStream`)
 2. If the LLM returns tool calls, dispatch them via the tool registry
-3. Append tool results to the conversation
+3. Append tool results to the conversation — when `enable_tool_clearing = true`, bulky older tool outputs beyond `tool_clearing_keep_recent` rounds are compacted via `clear_old_tool_results!`
 4. Repeat from step 1 until the LLM responds with text only, or `max_tool_iterations` is reached
 
 Tool calls within a single LLM response are executed sequentially. Results are cached by `hash(name, arguments)` within a turn to avoid duplicate dispatches.

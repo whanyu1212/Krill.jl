@@ -21,6 +21,9 @@ makedocs(;
         "Guide" => [
             "Getting Started" => "guide/getting_started.md",
             "Configuration" => "guide/configuration.md",
+            "LLM Providers" => "guide/providers.md",
+            "Memory & Long Context" => "guide/memory.md",
+            "Streaming & Multimodal" => "guide/streaming_multimodal.md",
             "Architecture" => "guide/architecture.md",
             "Features" => "guide/features.md",
             "Agents & Subagents" => "guide/agents.md",

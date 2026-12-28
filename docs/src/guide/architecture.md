@@ -36,10 +36,10 @@ graph TD
   end
 
   subgraph I["Intelligence"]
-    SC["Session consumer\nprompt build → LLM → tool loop → persist"]
-    TR["ToolRegistry\nlocal · MCP · skills"]
-    LM["LLM providers\nOpenAI · Gemini"]
-    MEM["Memory\nconsolidate · summarize"]
+    SC["Session consumer\nhydrate · prompt → SSE stream → tool loop → persist"]
+    TR["ToolRegistry\nlocal · memory · MCP · skills"]
+    LM["LLM providers\nOpenAI · Gemini · Codex · OpenAI-compat"]
+    MEM["Memory & Recall\nBM25/RRF · compaction · async dreaming"]
     CR["Cron · Subagents\nscheduled · background tasks"]
   end
 
@@ -50,10 +50,10 @@ graph TD
   SC --> LM
   SC --> MEM
   SC --> CR
-  SC -->|OutboundMessage| MH
+  SC -->|OutboundMessage / live edits| MH
   MH --> CM
-  CM -->|send| TG
-  CM -->|send| DC
+  CM -->|send / upload| TG
+  CM -->|send / upload| DC
 
   style T fill:#112240,stroke:#4063d8,stroke-width:1.5px,color:#c8d8f0
   style O fill:#0d1e35,stroke:#2a5298,stroke-width:1.5px,color:#c8d8f0
@@ -100,26 +100,26 @@ sequenceDiagram
   participant TOOLS as Tools
   participant MGR as ChannelManager
 
-  P->>CH: raw event
+  P->>CH: raw event (text / media / voice)
   CH->>HUB: normalized message
   HUB->>HUB: dedup check
   HUB->>SES: dequeue
-  SES->>SES: load history + memory
-  SES->>LLM: prompt (instructions + context)
-  LLM-->>SES: response
+  SES->>CH: hydrate_media (+ voice STT)
+  SES->>SES: load history + bounded memory
+  SES->>LLM: prompt (instructions + compacted context)
+  LLM-->>CH: live SSE deltas (via LiveTurnStream)
 
   loop tool calls
-    SES->>TOOLS: execute
-    TOOLS-->>SES: result
+    SES->>TOOLS: execute (live progress edit)
+    TOOLS-->>SES: result (older bulky results cleared)
     SES->>LLM: continue
-    LLM-->>SES: response
+    LLM-->>CH: streamed deltas
   end
 
-  SES->>SES: persist turns
-  SES->>SES: consolidate memory
-  SES->>HUB: reply
+  SES->>SES: persist turns + async dreaming
+  SES->>HUB: final reply (edits streamed msg)
   HUB->>MGR: dispatch
-  MGR->>CH: send
+  MGR->>CH: send / edit
   CH->>P: delivered
 ```
 
@@ -145,24 +145,23 @@ sequenceDiagram
 }}%%
 graph LR
   subgraph NATIVE["Provider-native tools"]
-    NS["web search\nOpenAI · Gemini"]
+    NS["web search\nOpenAI · Codex · Gemini"]
     NC["code interpreter\n(optional)"]
   end
 
   subgraph LOCAL["Local built-ins"]
-    FT["file tools\nread · write · edit · list · search"]
+    FT["file tools\nread · write · edit · list"]
     WF["web_fetch\nURL → markdown"]
-    GH["github\ngh CLI wrapper"]
-    GW["google_workspace\ngws CLI wrapper"]
-    EX["exec\n(optional)"]
-    CC["claude_code / codex\n(optional)"]
-    CR["cron tools\nadd · list · remove"]
-    SP["spawn tools\nspawn · list · cancel"]
+    MM["memory & sessions\nBM25 recall · topics"]
+    MSG["message · send_file\ntext & media uploads"]
+    GH["github · google_workspace\nCLI wrappers"]
+    EX["exec · claude_code · codex\n(optional)"]
+    CR["cron · spawn tools\nschedule & subagents"]
   end
 
   subgraph SKILLS["Skills"]
     SK["context/skills/*/SKILL.md\nalways-on or on-demand"]
-    BSK["built-in skills\nbundled with Krill"]
+    BSK["built-in + ClawHub skills\nvalidated store"]
   end
 
   subgraph MCP["MCP servers"]
@@ -178,12 +177,11 @@ graph LR
   NC --> SC
   FT --> TR
   WF --> TR
+  MM --> TR
+  MSG --> TR
   GH --> TR
-  GW --> TR
   EX --> TR
-  CC --> TR
   CR --> TR
-  SP --> TR
   MS1 -->|mcp_name_tool| TR
   MS2 -->|mcp_name_tool| TR
   SK --> PC
@@ -228,29 +226,30 @@ The runtime boundary types shared by all subsystems:
 - dispatch events and counters
 
 
-### `ChannelInterface`
+### `ChannelInterface` & `Streaming`
 
-`AbstractChannel` keeps integrations minimal: identify, normalize, send, start/stop.
+`AbstractChannel` keeps integrations minimal: identify, normalize, send, edit (`edit_direct`), media hydration (`hydrate_media`), outbound uploads (`send_media_direct`), and start/stop. `LiveTurnStream` layers throttled SSE previews and live tool-step progress on top of channels that support editing.
 
 
-### `Sessions` and `Memory`
+### `Sessions`, `Memory`, and `MemorySearch`
 
-Session history and durable assistant memory are separated on purpose.
+Session history and durable assistant memory are separated on purpose (see [Memory & Long Context](memory.md)):
 
-- `SessionStore` writes ordered turn history to JSONL
-- `MemoryStore` writes per-session `MEMORY.md`, `HISTORY.md`, and `state.json` — the consolidator periodically compresses durable facts out of long histories
-- `GlobalMemoryStore` writes a per-user `MEMORY.md` keyed by `user_id` — shared across all channels and sessions for the same user, updated explicitly via `/remember`
+- `SessionStore` writes ordered turn history to JSONL (searchable via `sessions_search` / `sessions_read`)
+- `MemoryStore` writes per-session `MEMORY.md` (bounded on prompt injection), `topics/<slug>.md`, `HISTORY.md`, and `state.json` (which also stores persisted rolling compaction summaries)
+- `GlobalMemoryStore` writes a per-user `MEMORY.md` + `topics/` keyed by `user_id` — shared across all channels and sessions via `/remember` or `memory_write`
+- `MemorySearch` provides pure-Julia BM25 indexing and optional hybrid RRF embeddings for the 5 memory/session recall tools
 
 
 ### `Tools`, `Skills`, and `MCP`
 
 The intelligence surface is layered rather than monolithic.
 
-- `ToolRegistry` holds local tool definitions and validation
-- skills provide markdown instructions — always-on or on-demand via `read_skill`
+- `ToolRegistry` holds local tool definitions and validation (including `send_file` and BM25 recall tools)
+- skills provide markdown instructions — always-on or on-demand via `read_skill` (plus validated ClawHub community skills)
 - MCP connections discover external tools and register them into the same registry
 
-**Note:** Julia has no official MCP SDK. Krill's MCP client (`src/tools/mcp.jl`) implements JSON-RPC initialize / list / call over stdio and HTTP from scratch. It covers common cases well but may have edge-case issues with unusual servers. See [Known Limitations](/guide/features#Known-Limitations).
+**Note:** Julia has no official MCP SDK. Krill's MCP client (`src/tools/mcp.jl`) implements JSON-RPC initialize / list / call over stdio and HTTP from scratch. It covers common cases well but may have edge-case issues with unusual servers. See [Known Limitations](features.md#Known-Limitations).
 
 
 ### `PromptContext`
@@ -258,22 +257,24 @@ The intelligence surface is layered rather than monolithic.
 Krill composes the instruction stack explicitly on every turn:
 
 1. base system prompt
-2. workspace bootstrap docs (`SOUL.md`, `AGENTS.md`, `USER.md`, `TOOLS.md`)
+2. workspace bootstrap docs (`AGENTS.md`, `SOUL.md`, `USER.md`, `TOOLS.md`)
 3. skill metadata summary
 4. always-on skill bodies
 5. global memory (`## User Profile`) — cross-channel user profile, written via `/remember`
-6. session memory (`## Session Memory`) — per-chat consolidated memory
-7. tool-output safety notice
-8. runtime metadata (channel, session key, chat ID, UTC timestamp)
+6. bounded session memory (`## Session Memory`) — capped `MEMORY.md` index
+7. memory recall guidance (`## Persistent Memory & Recall`) when memory tools are enabled
+8. tool-output safety notice
+9. runtime metadata (channel, session key, chat ID, UTC timestamp)
 
 
 ### `LLM`
 
-- OpenAI Responses API payloads
-- Gemini native `generateContent`
-- Gemini OpenAI-compatible chat completions
-- context-window trimming and dropped-history summarization
-- tool call extraction and continuation loops
+- OpenAI Responses API (`OpenAIProvider`) with SSE streaming
+- Gemini native `generateContent` / `streamGenerateContent` (`GeminiProvider`)
+- ChatGPT / Codex OAuth Responses SSE (`CodexProvider`) with automatic token refresh
+- OpenAI-compatible Chat Completions (`OpenAICompatProvider`, `GeminiOpenAICompatProvider`) for Ollama, vLLM, xAI, OpenRouter, and custom endpoints
+- Audio transcription (`transcribe_audio`) via OpenAI-compatible `/audio/transcriptions`
+- Context-window trimming, tool-result micro-compaction (`clear_old_tool_results!`), and persisted rolling compaction
 
 
 ### `Cron` and `Subagent`
@@ -285,7 +286,7 @@ Both inject work back into the same runtime rather than creating a separate orch
 
 ## `RuntimeState` — Composition Root
 
-`RuntimeState(...)` is where the whole stack is assembled: channels, tool registry, MCP connections, prompt builder, LLM processor, memory hooks, cron, and subagents. Startup and shutdown are owned here.
+`RuntimeState(...)` is where the whole stack is assembled: channels, tool registry, MCP connections, prompt builder, LLM processor, streaming/multimodal hooks, memory tools and async dreaming, cron, and subagents. Startup and shutdown are owned here.
 
 ## Filesystem Layout
 
@@ -302,12 +303,15 @@ The agent can read and write inside this directory. File tools are restricted to
 
 | Path | Owned by | Purpose |
 | --- | --- | --- |
-| `sessions/.../history.jsonl` | `SessionStore` | ordered user/assistant turns |
-| `memory/.../MEMORY.md` | `MemoryStore` | consolidated per-session memory |
+| `sessions/.../history.jsonl` | `SessionStore` | ordered user/assistant turns (searchable via BM25) |
+| `memory/.../MEMORY.md` | `MemoryStore` | compact per-session memory index (bounded on injection) |
+| `memory/.../topics/<slug>.md` | `MemoryStore` | on-demand session topic notes |
 | `memory/.../HISTORY.md` | `MemoryStore` | archived consolidation batches |
-| `memory/.../state.json` | `MemoryStore` | consolidation offsets and failures |
+| `memory/.../state.json` | `MemoryStore` | consolidation offsets & persisted rolling compaction summary |
 | `global_memory/<user_id>/MEMORY.md` | `GlobalMemoryStore` | cross-channel user profile, written via `/remember` |
+| `global_memory/<user_id>/topics/<slug>.md` | `GlobalMemoryStore` | cross-channel user topic notes |
 | `cron/jobs.json` | `CronService` | persisted schedules |
+| `skill_store/` | `SkillStore` | ClawHub quarantine, verified skills, and `manifest.json` |
 | `dead_letters.jsonl` | `ChannelManager` | failed dispatch records |
 
 Krill manages this directory itself — it is never exposed to the agent's file tools.

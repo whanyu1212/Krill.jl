@@ -6,12 +6,26 @@ This page is a curated entry point into the public API. For higher-level behavio
 CurrentModule = Krill
 ```
 
-## Agent
+## Agent & Configuration
 
 ```@docs
 Krill.Agent
 Krill.AgentHooks
 Krill.RetryConfig
+Krill.MemoryConfig
+Krill.BuiltinToolsConfig
+Krill.SkillsConfig
+Krill.ClaudeCodeConfig
+Krill.CodexConfig
+Krill.PromptContextConfig
+Krill.SubagentConfig
+Krill.ClawHubConfig
+Krill.StreamingConfig
+Krill.MultimodalConfig
+Krill.KrillConfig
+Krill.load_config
+Krill.make_provider
+Krill.start_agent!
 ```
 
 ## Runtime
@@ -64,7 +78,7 @@ Krill.seen!
 Krill.has_seen
 ```
 
-## Channels
+## Channels & Media
 
 ```@docs
 Krill.AbstractChannel
@@ -78,20 +92,49 @@ Krill.start_channel!
 Krill.stop_channel!
 Krill.send_typing
 Krill.send_direct
+Krill.edit_direct
+Krill.supports_editing
+Krill.extract_message_id
+Krill.hydrate_media
+Krill.send_media_direct
 Krill.TelegramClient
 Krill.TelegramAPIError
 Krill.TelegramChannel
 Krill.TelegramWebhookChannel
 Krill.get_updates
+Krill.get_file
+Krill.download_file
 Krill.send_message
+Krill.edit_message
+Krill.send_photo
+Krill.send_document
+Krill.send_voice
+Krill.send_audio
 Krill.send_chat_action
 Krill.set_webhook
 Krill.delete_webhook
 Krill.run_polling
+Krill.normalize_update
 Krill.make_telegram_sender
 Krill.DiscordChannel
 Krill.discord_send_message
+Krill.discord_edit_message
+Krill.discord_send_file
+Krill.discord_download_attachment
 Krill.discord_trigger_typing
+```
+
+## Live Streaming
+
+```@docs
+Krill.LiveTurnStream
+Krill.format_tool_args_summary
+Krill.render_stream_preview
+Krill.on_tool_start!
+Krill.on_tool_done!
+Krill.on_text_delta!
+Krill.flush_stream!
+Krill.stream_message_id
 ```
 
 ## Sessions and Memory
@@ -110,9 +153,31 @@ Krill.MemoryStore
 Krill.memory_dir
 Krill.load_memory
 Krill.save_memory!
+Krill.list_memory_topics
+Krill.load_memory_topic
+Krill.save_memory_topic!
+Krill.append_memory_note!
 Krill.append_history!
 Krill.load_memory_state
 Krill.save_memory_state!
+Krill.bound_memory_for_prompt
+Krill.GlobalMemoryStore
+Krill.load_global_memory
+Krill.save_global_memory!
+Krill.consolidate_global_memory!
+Krill.BM25Document
+Krill.BM25Index
+Krill.SearchResult
+Krill.add_document!
+Krill.bm25_index
+Krill.bm25_search
+Krill.rrf_fuse
+Krill.compute_embeddings
+Krill.make_cached_embedder
+Krill.search_memory
+Krill.search_sessions
+Krill.read_session_window
+Krill.register_memory_tools!
 Krill.SessionCancelScope
 Krill.request_cancel!
 Krill.is_cancelled
@@ -124,13 +189,19 @@ Krill.consolidate_session_memory!
 Krill.make_memory_consolidator
 ```
 
-## Tools and Skills
+## Tools, Skills & ClawHub
 
 ```@docs
 Krill.ToolDef
 Krill.SkillDef
 Krill.load_always_skills
 Krill.register_builtin_tools!
+Krill.ClawHubClient
+Krill.SkillStore
+Krill.ValidationPolicy
+Krill.ValidationResult
+Krill.validate_skill
+Krill.register_clawhub_tools!
 ```
 
 ## Prompt Context
@@ -151,10 +222,16 @@ Krill.OpenAIProvider
 Krill.OpenAIAPIError
 Krill.GeminiProvider
 Krill.GeminiOpenAICompatProvider
+Krill.OpenAICompatProvider
+Krill.CodexProvider
+Krill.default_codex_auth_path
+Krill.load_codex_auth
 Krill.LLMUsage
 Krill.LLMToolCall
 Krill.LLMResponse
 Krill.chat_completion
+Krill.transcribe_audio
+Krill.clear_old_tool_results!
 Krill.make_llm_processor
 ```
 

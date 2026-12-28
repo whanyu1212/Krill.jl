@@ -15,9 +15,9 @@ Krill configuration is layered: `krill.toml` for durable project defaults, `.env
 Which channels start is controlled entirely by `krill.toml` — no code change needed. Set `enabled = true` on any channel and it is picked up automatically when you run `bin/krill.jl`.
 
 ```toml
-# LLM provider
+# LLM provider — "openai", "gemini", "codex", or "openai_compat"
 [provider]
-name    = "openai"              # "openai" or "gemini"
+name    = "openai"
 model   = "gpt-5.4"
 api_key = "$OPENAI_API_KEY"     # or set in .env
 
@@ -32,11 +32,34 @@ enabled    = false
 bot_token  = "$DISCORD_BOT_TOKEN"
 allow_from = ["*"]
 
-# Runtime paths
+# Runtime paths, context budget & live streaming
 [llm]
 workspace                     = "context"
 data_dir                      = "$KRILL_DATA_DIR"   # defaults to ~/.krill
+max_context_tokens            = 64000
 builtin_restrict_to_workspace = false
+stream                        = true
+stream_edit_interval_s        = 0.7
+stream_show_tool_progress     = true
+
+# Memory recall, bounded injection, compaction & async dreaming
+[memory]
+enable_memory_tools           = true        # memory_search/get/write + sessions_search/read
+max_injected_lines            = 200
+max_injected_chars            = 12000
+enable_compaction             = true        # persisted rolling compaction
+enable_tool_clearing          = true        # clear bulky older tool outputs
+tool_clearing_keep_recent     = 2
+tool_clearing_threshold_chars = 1500
+async_consolidation           = true        # background "dreaming"
+enable_embeddings             = false       # optional hybrid BM25 + RRF embeddings
+
+# Inbound media hydration & voice note transcription
+[multimodal]
+enable_media_download         = true
+max_media_bytes               = 20971520    # 20 MB cap
+enable_voice_transcription    = true
+transcription_model           = "gpt-4o-mini-transcribe"
 
 # Agent identity and tool toggles
 [profile]
@@ -78,6 +101,8 @@ Authorization = "Bearer $HF_TOKEN"
 
 Token values beginning with `$` are expanded from the environment at startup, so secrets stay in `.env` and `krill.toml` can be safely version-controlled (without the tokens).
 
+For deep dives on individual config sections, see [LLM Providers](providers.md), [Memory & Long Context](memory.md), and [Streaming & Multimodal](streaming_multimodal.md).
+
 
 ## Environment Variables
 
@@ -87,9 +112,12 @@ The recommended approach is to keep tokens in `.env` and reference them from `kr
 | --- | --- |
 | `TELEGRAM_BOT_TOKEN` | Telegram bot token |
 | `DISCORD_BOT_TOKEN` | Discord bot token |
-| `OPENAI_API_KEY` | OpenAI provider key |
-| `GEMINI_API_KEY` | Gemini provider key |
+| `OPENAI_API_KEY` | OpenAI provider key (also used for default voice transcription & OpenAI embeddings) |
+| `GEMINI_API_KEY` | Gemini provider key (also used for Gemini embeddings) |
+| `GH_PAT` | GitHub personal access token (for GitHub MCP server) |
 | `HF_TOKEN` | Hugging Face API token (for HF MCP server) |
+| `CLAWHUB_TOKEN` | Optional ClawHub bearer token for private skills |
+| `KRILL_DATA_DIR` | Override runtime state directory (defaults to `~/.krill`) |
 
 
 ## Tools
@@ -103,6 +131,7 @@ Run on the provider's infrastructure. Pass them through via `provider_builtins =
 | Provider | Tools |
 | --- | --- |
 | OpenAI | `web_search`, `code_interpreter` |
+| Codex OAuth | `web_search` |
 | Gemini | `googleSearch`, `urlContext`, `codeExecution` |
 
 OpenAI `web_search` and Gemini `googleSearch` return clean, cited results. Set `provider_builtins = true` for most bots. If native search returns poor results, the agent can delegate deeper research to `claude_code` or `codex`.
@@ -115,6 +144,9 @@ Implemented by Krill and registered in a local `ToolRegistry`.
 | --- | --- |
 | `read_file`, `write_file`, `edit_file`, `list_dir` | File operations within the context directory |
 | `web_fetch` | Fetch a specific URL as markdown |
+| `message`, `send_file` | Send text messages or upload files/media back to Telegram/Discord |
+| `memory_search`, `memory_get`, `memory_write` | Pure-Julia BM25 (+ optional RRF) memory search and topic-file updates |
+| `sessions_search`, `sessions_read` | BM25 search and windowed transcript reading across past sessions |
 | `github` | Wraps the `gh` CLI |
 | `google_workspace` _(optional)_ | Wraps the `gws` CLI for Gmail, Calendar, Drive |
 | `exec` _(optional)_ | Shell commands — disabled by default |
@@ -164,7 +196,7 @@ MCP is the right choice for tools not in Krill's built-ins: database queries, ca
 | `tool_timeout_s` | Per-call execution timeout |
 | `cache_tools` | Cache tool schemas on startup |
 
-**Note:** Krill has no official Julia MCP SDK — the client is built from scratch. It handles common cases well but may have edge-case issues with non-standard servers. See [Known Limitations](/guide/features#Known-Limitations).
+**Note:** Krill has no official Julia MCP SDK — the client is built from scratch. It handles common cases well but may have edge-case issues with non-standard servers. See [Known Limitations](features.md#Known-Limitations).
 
 
 ## ClawHub Skill Registry
@@ -195,14 +227,14 @@ blocked_authors = []
 
 Installed skills are stored in `~/.krill/skill_store/` with separate `quarantine/` and `verified/` directories. A `manifest.json` tracks all entries with status, version, SHA-256 hash, and timestamps.
 
-See [Security](/guide/security) for details on the validation gate and what it catches.
+See [Security](security.md) for details on the validation gate and what it catches.
 
 
 ## Filesystem Layout
 
 ### `context/` — agent sandbox (committed to git)
 
-Bootstrap docs and skills live here. The agent can read and write inside this directory; it cannot escape it.
+Bootstrap docs and skills live here. The agent can read and write inside this directory; it cannot escape it when `builtin_restrict_to_workspace = true`.
 
 | File | Commit? | Purpose |
 | --- | --- | --- |
@@ -225,10 +257,13 @@ Bootstrap docs and skills live here. The agent can read and write inside this di
 
 | Path | Purpose |
 | --- | --- |
-| `sessions/<session>/history.jsonl` | Turn-by-turn session history |
-| `memory/<session>/MEMORY.md` | Consolidated durable memory |
+| `sessions/<session>/history.jsonl` | Turn-by-turn session history (searchable via `sessions_search`) |
+| `memory/<session>/MEMORY.md` | Compact durable memory index (bounded on prompt injection) |
+| `memory/<session>/topics/<slug>.md` | On-demand session topic notes |
 | `memory/<session>/HISTORY.md` | Archived consolidation dumps |
-| `memory/<session>/state.json` | Memory bookkeeping |
+| `memory/<session>/state.json` | Consolidation offsets and persisted rolling compaction summary |
+| `global_memory/<user_id>/MEMORY.md` | Cross-channel user profile (`/remember`) |
+| `global_memory/<user_id>/topics/<slug>.md` | Cross-channel user topic notes |
 | `cron/jobs.json` | Persisted cron jobs |
 | `skill_store/manifest.json` | ClawHub skill registry manifest |
 | `skill_store/quarantine/<slug>/` | Skills awaiting validation |

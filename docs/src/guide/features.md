@@ -45,12 +45,12 @@ Both paths are equivalent. `Agent` is more convenient when you want to share, in
 | Parameter | What it does |
 | --- | --- |
 | `channel` | Where messages come from and go to (Telegram, Discord) |
-| `llm_provider` / `provider` | Which LLM to use — `OpenAIProvider` or `GeminiProvider` |
+| `llm_provider` / `provider` | Which LLM backend to use — `OpenAIProvider`, `GeminiProvider`, `CodexProvider`, `OpenAICompatProvider`, or `GeminiOpenAICompatProvider` (see [LLM Providers](providers.md)) |
 | `system_prompt` | Base instructions prepended to every conversation |
 | `workspace` | Agent file sandbox — bootstrap docs and skills live here |
 | `data_dir` | Krill state directory — sessions, memory, cron (`~/.krill` by default) |
 
-See [Architecture](/guide/architecture) for the full component picture.
+See [Architecture](architecture.md) for the full component picture.
 
 ## Hooks
 
@@ -109,8 +109,11 @@ Enabled with `llm_enable_builtin_tools=true`. Always available regardless of pro
 | --- | --- |
 | `read_file`, `write_file`, `edit_file`, `list_dir` | File operations inside `workspace` |
 | `web_fetch` | Fetch a specific URL as markdown |
+| `message` | Send a text message to a chat ID (registered when a send function is available) |
+| `send_file` | Upload a local image, PDF, audio, or document back to Telegram/Discord |
+| `memory_search`, `memory_get`, `memory_write` | Pure-Julia BM25 (+ optional RRF) search & topic-file persistence (see [Memory & Long Context](memory.md)) |
+| `sessions_search`, `sessions_read` | BM25 search and windowed reads across past session transcripts |
 | `github` | Wraps the `gh` CLI |
-| `message` | Send a message to a chat ID (only registered when a send function is available) |
 | `exec` | Shell commands — opt-in via `llm_builtin_enable_exec=true` |
 | `google_workspace` | Wraps the `gws` CLI for Gmail, Calendar, Drive — opt-in via `llm_enable_google_workspace=true` |
 | `claude_code` | Delegate a task to Claude Code CLI — opt-in via `llm_enable_claude_code=true` |
@@ -281,11 +284,11 @@ User: "Find me a skill for PDF processing"
 
 Verified skills are discovered as a third source alongside workspace and builtin skills, with lowest precedence (workspace > builtin > clawhub). A workspace skill with the same name always wins.
 
-ClawHub skills are also subject to prompt injection hardening beyond the validation gate: their descriptions are not injected into the system prompt (replaced by a static `(third-party, on-demand)` marker), `always: true` in their frontmatter is ignored, and content returned via `read_skill` is wrapped in an explicit untrusted-content frame. See [Security](/guide/security) for details.
+ClawHub skills are also subject to prompt injection hardening beyond the validation gate: their descriptions are not injected into the system prompt (replaced by a static `(third-party, on-demand)` marker), `always: true` in their frontmatter is ignored, and content returned via `read_skill` is wrapped in an explicit untrusted-content frame. See [Security](security.md) for details.
 
 Community skills use the same `SKILL.md` format. Some may reference tool names from other frameworks — minor edits may be needed to map to Krill's tool names.
 
-No API key is required for searching and installing public skills. See [Configuration](/guide/configuration) for the full `[clawhub]` config section and [Security](/guide/security) for details on the validation gate.
+No API key is required for searching and installing public skills. See [Configuration](configuration.md) for the full `[clawhub]` config section and [Security](security.md) for details on the validation gate.
 
 ### Creating Custom Skills
 
@@ -308,14 +311,15 @@ Key design principles:
 On every turn, Krill assembles the system prompt from multiple sources in order:
 
 1. `system_prompt` from `RuntimeState`
-2. Bootstrap docs from `workspace` — `SOUL.md`, `AGENTS.md`, `USER.md`, `TOOLS.md`
+2. Bootstrap docs from `workspace` — `AGENTS.md`, `SOUL.md`, `USER.md`, `TOOLS.md`
 3. Skill metadata summary (names + descriptions of available skills)
 4. Always-on skill bodies (`always: true`)
-5. Session memory from `MEMORY.md`
-6. Tool-output safety notice
-7. Runtime metadata — channel name, session key, chat ID, user ID, UTC timestamp
+5. Global user profile (`## User Profile`) and bounded session memory (`## Session Memory`)
+6. Memory recall guidance (`## Persistent Memory & Recall`, when memory tools are enabled)
+7. Tool-output safety notice
+8. Runtime metadata — channel name, session key, chat ID, user ID, UTC timestamp
 
-This is assembled fresh every turn, so changes to bootstrap docs or skills take effect immediately without restarting.
+This is assembled fresh every turn, so changes to bootstrap docs or skills take effect immediately without restarting. See [Prompt Construction](prompt_construction.md) for the full breakdown.
 
 ## Slash Commands
 
@@ -326,63 +330,26 @@ Users can send slash commands directly in the chat. These are handled by the ses
 | `/help` | Show available commands and current session info (turn count, age) |
 | `/new` | Clear the session history and start fresh |
 | `/stop` | Interrupt the currently running LLM task |
-| `/remember <fact>` | Save a fact to the user's global memory profile (see [Global Memory](#global-memory) below) |
+| `/remember <fact>` | Save a fact to the user's global memory profile (see [Memory & Long Context](memory.md)) |
 
-## Memory
+## Memory & Long Context
 
-Krill has a two-layer memory system: **session memory** (per-chat, automatic) and **global memory** (per-user, explicit).
+Krill combines **two durable memory scopes** (per-session memory + cross-channel global user profile) with **pure-Julia BM25 recall tools** and **three layers of long-context protection**:
 
-### Session Memory
+- **Bounded prompt injection** — `MEMORY.md` is capped to `max_injected_lines` / `max_injected_chars` so it stays a compact index while detailed notes live in `topics/<slug>.md`.
+- **5 BM25 (+ optional RRF embeddings) recall tools** — `memory_search`, `memory_get`, `memory_write`, `sessions_search`, and `sessions_read`.
+- **Tool-result clearing & persisted rolling compaction** — older bulky tool outputs are compacted inside multi-step tool loops (`clear_old_tool_results!`), and dropped turn summaries persist in `state.json`.
+- **Async background dreaming** — LLM-driven memory consolidation runs asynchronously after replying so latency stays low.
 
-Per-session durable memory that persists across restarts. Scoped to a session key (e.g. `telegram:123`), so each chat has its own isolated memory store.
+See [Memory & Long Context](memory.md) for architecture diagrams, `MemoryConfig` options, and on-disk layout.
 
-Enable with `llm_enable_memory=true` and `llm_enable_memory_consolidation=true`.
+## Streaming & Multimodal
 
-**How it works:**
+- **Live SSE replies & tool progress** — `LiveTurnStream` streams token deltas and active tool steps into a single in-place edited Telegram or Discord message (`StreamingConfig`), then cleanly replaces it with the final formatted reply.
+- **Inbound media hydration & voice STT** — Photos, PDFs, documents, and voice notes are downloaded within `max_media_bytes` (20 MB default), voice audio is transcribed via `transcribe_audio` (persisted into session history), and multimodal parts are forwarded to the LLM (`MultimodalConfig`).
+- **Outbound media uploads** — The `send_file` tool uploads workspace files, images, PDFs, and audio back to the invoking Telegram or Discord chat.
 
-1. After each turn, a consolidation process scans new history entries
-2. It calls the LLM to extract durable facts and merge them into `MEMORY.md`
-3. Processed history is archived to `HISTORY.md` so `MEMORY.md` stays compact
-4. On the next turn, `MEMORY.md` is injected into the system prompt as `## Session Memory`
-
-Files written under `~/.krill/memory/<session>/`:
-
-| File | Purpose |
-| --- | --- |
-| `MEMORY.md` | Live consolidated memory — injected each turn |
-| `HISTORY.md` | Archived consolidation batches |
-| `state.json` | Offsets and failure tracking |
-
-### Global Memory
-
-Cross-channel user profile that persists across sessions and channels. Keyed by `user_id` (not session key), so the same user is recognised whether they message from Telegram, Discord, or any other channel.
-
-Enable by passing `llm_global_memory_store` to `RuntimeState`.
-
-**How it works:**
-
-1. Users write facts explicitly with `/remember <fact>`
-2. The LLM merges the new fact into the existing profile — deduplicating, resolving contradictions, and reorganising into coherent sections
-3. The updated profile is saved to `MEMORY.md` for that user
-4. On every turn, the profile is injected into the system prompt as `## User Profile`, above session memory
-
-Files written under `~/.krill/global_memory/<user_id>/`:
-
-| File | Purpose |
-| --- | --- |
-| `MEMORY.md` | Live user profile — injected every turn across all sessions |
-
-**Prompt injection order** (when both layers are enabled):
-
-```
-[Base system prompt]
-[Bootstrap docs]
-[Skills]
-## User Profile       ← global memory (cross-channel)
-## Session Memory     ← session memory (per-chat)
-[Tool safety notice]
-[Runtime metadata]
-```
+See [Streaming & Multimodal](streaming_multimodal.md) for diagrams and configuration.
 
 ## Cron
 
@@ -408,7 +375,7 @@ Enable with `llm_enable_subagents=true`.
 
 ```
 User: "Research X and summarise it"
-  → LLM calls spawn_subagent(task="Research X")
+  → LLM calls spawn(task="Research X")
   → Subagent runs in its own session with its own tool loop
   → Result injected into parent session when done
   → LLM continues with the result
@@ -428,8 +395,9 @@ Key behaviours:
 channel = TelegramChannel(TelegramClient(token); allow_from=["123456789"])
 ```
 
-- Long polling via `TelegramChannel`
-- HTTP webhook via `TelegramWebhookChannel`
+- Long polling via `TelegramChannel` and HTTP webhook via `TelegramWebhookChannel` (with `X-Telegram-Bot-Api-Secret-Token` verification)
+- Live in-place message editing (`edit_message`) for SSE streaming and tool progress
+- Media hydration (`get_file` / `download_file`) and multipart uploads (`send_photo`, `send_document`, `send_voice`, `send_audio`)
 - Normalises text, media, callback queries, and channel posts into `InboundMessage`
 - `allow_from` controls which user IDs can interact (`["*"]` to allow all)
 
@@ -439,8 +407,8 @@ channel = TelegramChannel(TelegramClient(token); allow_from=["123456789"])
 channel = DiscordChannel(DiscordClient(token); allow_from=["*"])
 ```
 
-- Gateway client for `MESSAGE_CREATE` events
-- REST client for sending and typing indicators
+- Gateway client for `MESSAGE_CREATE` events and REST client for sending, editing (`discord_edit_message`), and typing indicators
+- Stream-capped attachment downloads (`discord_download_attachment`) and multipart uploads (`discord_send_file`)
 - Long messages split automatically on outbound
 - Markdown formatter converts tables → code blocks, headings → bold, HRs → Unicode lines
 
@@ -459,10 +427,8 @@ Open an issue with the raw JSON-RPC exchange and server name if you hit one of t
 
 ### Memory
 
-- **No memory retrieval tool** — the full `MEMORY.md` is dumped into context every turn; the LLM can't search or query it selectively
-- **No memory size cap** — if `MEMORY.md` grows large, it eats into the context window with no automatic pruning
-- **Session memory consolidation quality depends on the LLM** — the summarizer may drop facts the user considers important, or retain noise
-- **Global memory is explicit-only** — the user must invoke `/remember <fact>`; the LLM does not write to global memory automatically
+- **Consolidation quality depends on the LLM** — background dreaming summarizes turns using the configured provider, which may occasionally drop nuanced facts or retain noise
+- **Embeddings are optional and in-memory cached** — pure-Julia BM25 works offline with zero setup, while optional hybrid RRF embeddings require an OpenAI/Gemini embedding endpoint
 
 ### Telegram rendering
 
@@ -470,11 +436,12 @@ Krill converts markdown to Telegram HTML before sending — bold, italic, strike
 
 - **Complex tables** — Tables with very wide columns or mixed-width content may not align well on mobile screens
 - **Nested formatting in tables** — Bold/italic inside table cells is stripped (the table is rendered as plain text inside `<pre>`)
-- **Long messages** — Telegram has a 4096-character limit per message; Krill does not currently split long responses automatically (Discord does)
+- **Long messages** — Telegram has a 4096-character limit per message; Krill does not currently split long final responses automatically (Discord does)
 - **HTML fallback** — If Telegram rejects the HTML (malformed tags from unusual LLM output), Krill retries as plain text, losing all formatting
 
 ### Current boundaries
 
-- Telegram and Discord only — more channels are roadmap
-- Entry points enable all tools by default — no per-tool UI yet
+- Telegram and Discord only — Slack and WhatsApp are on the [Roadmap](../notes/roadmap.md)
+- No native Anthropic Messages API provider yet (OpenAI, Gemini, Codex OAuth, and OpenAI-compatible endpoints are supported)
+- Entry points enable all configured tools globally — per-session tool profiles and allowlists are planned
 - `context/` is a plain directory, not a versioned or migrated store

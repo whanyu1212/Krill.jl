@@ -8,7 +8,7 @@ The most direct inspiration for this project is [nanobot](https://github.com/HKU
 
 ## OpenClaw / ClawHub
 
-[OpenClaw](https://github.com/openclaw/openclaw) is the open-source personal AI assistant that nanobot is a variant of. A lot of Krill's design thinking traces back to OpenClaw — the skill system, the bootstrap-docs-as-prompt pattern, and the idea that agent capabilities should be modular and user-composable. [ClawHub](https://clawhub.ai) is OpenClaw's community skill registry. Krill integrates with it — see [Security](/guide/security) for how that works.
+[OpenClaw](https://github.com/openclaw/openclaw) is the open-source personal AI assistant that nanobot is a variant of. A lot of Krill's design thinking traces back to OpenClaw — the skill system, the bootstrap-docs-as-prompt pattern, and the idea that agent capabilities should be modular and user-composable. [ClawHub](https://clawhub.ai) is OpenClaw's community skill registry. Krill integrates with it — see [Security](../guide/security.md) for how that works.
 
 ## Open-source LLM tooling
 
