@@ -24,6 +24,7 @@ using ..Memory:
     list_memory_topics,
     load_memory_state,
     save_memory_state!,
+    update_memory_state!,
     bound_memory_for_prompt
 using ..Tools: ToolRegistry, ToolDef, tools_schema, dispatch_tool, register_tool!, get_tool, tool_names
 

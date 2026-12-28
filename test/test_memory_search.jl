@@ -733,4 +733,185 @@
         @test occursin("Lives in Singapore", captured_instructions[])
         @test occursin("Persistent Memory & Recall", captured_instructions[])
     end
+
+    @testset "Codex PR #39 regressions: non-contiguous turn IDs, concurrent memory_write, and atomic state" begin
+        # 1. Non-contiguous dropped turns: small A fits while large B drops; later both A and B drop.
+        # Must fold A (and NOT re-summarize B or skip A).
+        tmp1 = mktempdir()
+        mstore1 = MemoryStore(; workspace = tmp1)
+        sum_prompts = String[]
+        mock_req1 =
+            (method, url, headers, body) -> begin
+                payload = JSON3.read(String(body))
+                instr = String(get(payload, :instructions, ""))
+                if occursin("rolling summary", lowercase(instr))
+                    txt = String(payload[:input][1][:content][1][:text])
+                    push!(sum_prompts, txt)
+                    return HTTP.Response(
+                        200,
+                        JSON3.write(
+                            Dict(
+                                "id" => "s_$(length(sum_prompts))",
+                                "output_text" => "RollingSummary_$(length(sum_prompts))",
+                            ),
+                        ),
+                    )
+                end
+                return HTTP.Response(200, JSON3.write(Dict("id" => "main", "output_text" => "ok")))
+            end
+        prov1 =
+            OpenAIProvider(api_key = "test", base_url = "https://example.test/v1", request = mock_req1, max_retries = 0)
+        proc1 = make_llm_processor(
+            prov1;
+            system_prompt = "Sys.",
+            memory_store = mstore1,
+            max_context_tokens = 120,
+            enable_history_summarization = true,
+        )
+
+        turn_a = TurnRecord(:user, "TURN_A_SMALL_FACT", uuid4(), nothing, now(UTC))
+        turn_b = TurnRecord(:assistant, "TURN_B_HUGE " * repeat("filler ", 140), uuid4(), nothing, now(UTC))
+        # ~116 tokens: fits inside max_context_tokens=120 alone with Sys.+hi (118 <= 120), pushing turn_a (5 tokens) out
+        turn_c = TurnRecord(:user, "TURN_C_MEDIUM " * repeat("recent ", 64), uuid4(), nothing, now(UTC))
+        msg1 = InboundMessage(channel = :test, session_key = "noncontig:1", user_id = "u1", chat_id = "c1", text = "hi")
+
+        # Step 1: [A (small), B (huge)] -> B is dropped while A still fits in budget
+        proc1(msg1, [turn_a, turn_b])
+        @test length(sum_prompts) == 1
+        @test occursin("TURN_B_HUGE", sum_prompts[1])
+        @test !occursin("TURN_A_SMALL_FACT", sum_prompts[1])
+        st_nc1 = load_memory_state(mstore1, "noncontig:1")
+        @test st_nc1.compacted_turn_ids == [string(turn_b.message_id)]
+
+        # Step 2: [A (small), B (huge), C (medium)] -> now both A and B are dropped.
+        # Only A should be sent as delta alongside RollingSummary_1 (B must not be re-summarized, A must not be skipped).
+        proc1(msg1, [turn_a, turn_b, turn_c])
+        @test length(sum_prompts) == 2
+        @test occursin("Prior rolling summary:\nRollingSummary_1", sum_prompts[2])
+        @test occursin("TURN_A_SMALL_FACT", sum_prompts[2])
+        @test !occursin("TURN_B_HUGE", sum_prompts[2])
+        st_nc2 = load_memory_state(mstore1, "noncontig:1")
+        @test Set(st_nc2.compacted_turn_ids) == Set([string(turn_a.message_id), string(turn_b.message_id)])
+
+        # Step 3: repeating [A, B, C] hits exact turn-ID cache with 0 extra summarizer calls
+        proc1(msg1, [turn_a, turn_b, turn_c])
+        @test length(sum_prompts) == 2
+
+        # 2a. Concurrent append_memory_note! during in-flight consolidation is preserved
+        tmp2 = mktempdir()
+        mstore2 = MemoryStore(; workspace = tmp2)
+        save_memory!(mstore2, "race:append", "# Initial Memory\n- Old fact")
+        started_a = Base.Event()
+        release_a = Base.Event()
+        prov2 = OpenAIProvider(
+            api_key = "test",
+            base_url = "https://example.test/v1",
+            request = (m, u, h, b) -> begin
+                notify(started_a)
+                wait(release_a)
+                return HTTP.Response(
+                    200,
+                    JSON3.write(Dict(
+                            "id" => "c_app",
+                            "output_text" => "# Consolidated Memory\n- Dreamed fact",
+                        )),
+                )
+            end,
+            max_retries = 0,
+        )
+        hist2 = [TurnRecord(:user, repeat("topic detail ", 25), uuid4(), nothing, now(UTC))]
+        t_app = @async consolidate_session_memory!(
+            prov2,
+            mstore2,
+            "race:append",
+            hist2;
+            config = MemoryConsolidatorConfig(unconsolidated_token_threshold = 10),
+        )
+        wait(started_a)
+        append_memory_note!(mstore2, "race:append", "Live tool note added mid-dream"; timestamp = DateTime(2026, 6, 15))
+        notify(release_a)
+        res_app = fetch(t_app)
+        @test res_app.consolidated
+        merged_mem = load_memory(mstore2, "race:append")
+        @test occursin("Dreamed fact", merged_mem)
+        @test occursin("Live tool note added mid-dream", merged_mem)
+
+        # 2b. Concurrent full replacement of MEMORY.md during in-flight consolidation is never clobbered
+        save_memory!(mstore2, "race:replace", "# Original Memory")
+        started_r = Base.Event()
+        release_r = Base.Event()
+        prov2b = OpenAIProvider(
+            api_key = "test",
+            base_url = "https://example.test/v1",
+            request = (m, u, h, b) -> begin
+                notify(started_r)
+                wait(release_r)
+                return HTTP.Response(
+                    200,
+                    JSON3.write(Dict(
+                        "id" => "c_rep",
+                        "output_text" => "# Stale Dream Overwrite",
+                    )),
+                )
+            end,
+            max_retries = 0,
+        )
+        t_rep = @async consolidate_session_memory!(
+            prov2b,
+            mstore2,
+            "race:replace",
+            hist2;
+            config = MemoryConsolidatorConfig(unconsolidated_token_threshold = 10),
+        )
+        wait(started_r)
+        save_memory!(mstore2, "race:replace", "# User Explicit Replacement")
+        notify(release_r)
+        res_rep = fetch(t_rep)
+        @test !res_rep.consolidated
+        @test res_rep.reason === :concurrent_modification
+        @test load_memory(mstore2, "race:replace") == "# User Explicit Replacement"
+        @test load_memory_state(mstore2, "race:replace").last_consolidated == 0
+
+        # 3. Concurrent dreaming advancing last_consolidated during compaction LLM call is NOT overwritten
+        tmp3 = mktempdir()
+        mstore3 = MemoryStore(; workspace = tmp3)
+        save_memory_state!(mstore3, "race:state", MemoryState(2, 0))
+        prov3 = OpenAIProvider(
+            api_key = "test",
+            base_url = "https://example.test/v1",
+            request = (m, u, h, body) -> begin
+                payload = JSON3.read(String(body))
+                instr = String(get(payload, :instructions, ""))
+                if occursin("rolling summary", lowercase(instr))
+                    # Simulate background dreamer finishing while summarizer request is in flight
+                    update_memory_state!(mstore3, "race:state") do st
+                        MemoryState(9, 0, st.compaction_summary, st.compacted_up_to, st.compacted_turn_ids)
+                    end
+                    return HTTP.Response(
+                        200,
+                        JSON3.write(Dict("id" => "s_race", "output_text" => "Compacted summary")),
+                    )
+                end
+                return HTTP.Response(200, JSON3.write(Dict("id" => "m_race", "output_text" => "done")))
+            end,
+            max_retries = 0,
+        )
+        proc3 = make_llm_processor(
+            prov3;
+            system_prompt = "Sys.",
+            memory_store = mstore3,
+            max_context_tokens = 100,
+            enable_history_summarization = true,
+        )
+        msg3 = InboundMessage(channel = :test, session_key = "race:state", user_id = "u1", chat_id = "c1", text = "now")
+        h3 = [
+            TurnRecord(:user, repeat("long turn ", 120), uuid4(), nothing, now(UTC)),
+            TurnRecord(:user, "short", uuid4(), nothing, now(UTC)),
+        ]
+        proc3(msg3, h3)
+        st_final = load_memory_state(mstore3, "race:state")
+        @test st_final.last_consolidated == 9
+        @test st_final.compaction_summary == "Compacted summary"
+        @test st_final.compacted_turn_ids == [string(h3[1].message_id)]
+    end
 end

@@ -26,15 +26,14 @@ function _make_history_summarizer(
     max_chars::Int = 2_000,
     memory_store::Union{Nothing,MemoryStore} = nothing,
     session_key::Union{Nothing,AbstractString} = nothing,
-    total_history_len::Union{Nothing,Int} = nothing,
+    history_turn_ids::Union{Nothing,Set{String}} = nothing,
 )
     return function (dropped_turns::Vector{TurnRecord})
         isempty(dropped_turns) && return nothing
 
-        dropped_count = length(dropped_turns)
         prior_summary = ""
-        prior_compacted = 0
-        prior_state = nothing
+        known_ids = String[]
+        known_id_set = Set{String}()
 
         if memory_store !== nothing && session_key !== nothing
             prior_state = try
@@ -42,25 +41,29 @@ function _make_history_summarizer(
             catch _
                 nothing
             end
-            if prior_state !== nothing
-                # Reset stale compaction state if session history was cleared/shorter
-                valid_checkpoint =
-                    total_history_len === nothing || prior_state.compacted_up_to <= total_history_len
-                if valid_checkpoint && prior_state.compacted_up_to > 0 &&
-                   !isempty(strip(prior_state.compaction_summary))
-                    # Cache hit: all dropped turns are already folded into the persisted summary!
-                    if prior_state.compacted_up_to >= dropped_count
-                        return prior_state.compaction_summary
-                    end
+            if prior_state !== nothing && !isempty(strip(prior_state.compaction_summary))
+                persisted_ids = prior_state.compacted_turn_ids
+                checkpoint_valid =
+                    !isempty(persisted_ids) &&
+                    (history_turn_ids === nothing || any(id -> id in history_turn_ids, persisted_ids))
+                if checkpoint_valid
                     prior_summary = strip(prior_state.compaction_summary)
-                    prior_compacted = prior_state.compacted_up_to
+                    append!(known_ids, persisted_ids)
+                    union!(known_id_set, persisted_ids)
                 end
             end
         end
 
-        delta_turns =
-            (prior_compacted > 0 && prior_compacted < dropped_count) ?
-            dropped_turns[(prior_compacted + 1):end] : dropped_turns
+        delta_turns = if isempty(known_id_set)
+            dropped_turns
+        else
+            TurnRecord[t for t in dropped_turns if !(string(t.message_id) in known_id_set)]
+        end
+
+        # Exact cache hit: every dropped turn identity is already folded into prior_summary
+        if isempty(delta_turns) && !isempty(prior_summary)
+            return prior_summary
+        end
 
         conversation_text = _format_turns_for_summary(delta_turns, max_chars)
         prompt_text = if isempty(prior_summary)
@@ -84,15 +87,27 @@ function _make_history_summarizer(
         summary = strip(response.text)
         isempty(summary) && return nothing
 
-        # Persist rolling compaction checkpoint back to state.json
+        # Atomically reload latest state.json under session lock so concurrent
+        # dreaming consolidation bookkeeping (last_consolidated / failures) is preserved.
         if memory_store !== nothing && session_key !== nothing
+            merged_ids = copy(known_ids)
+            for t in delta_turns
+                tid = string(t.message_id)
+                if !(tid in known_id_set)
+                    push!(merged_ids, tid)
+                    push!(known_id_set, tid)
+                end
+            end
             try
-                st = prior_state === nothing ? load_memory_state(memory_store, session_key) : prior_state
-                save_memory_state!(
-                    memory_store,
-                    session_key,
-                    MemoryState(st.last_consolidated, st.consolidation_failures, summary, dropped_count),
-                )
+                update_memory_state!(memory_store, session_key) do st
+                    return MemoryState(
+                        st.last_consolidated,
+                        st.consolidation_failures,
+                        summary,
+                        length(merged_ids),
+                        merged_ids,
+                    )
+                end
             catch e
                 @debug "failed to persist rolling compaction checkpoint" session_key=session_key exception=e
             end
@@ -277,7 +292,7 @@ function make_llm_processor(
                 max_chars = history_summarization_max_chars,
                 memory_store = memory_store,
                 session_key = msg.session_key,
-                total_history_len = length(history),
+                history_turn_ids = Set{String}(string(t.message_id) for t in history),
             )
         else
             nothing

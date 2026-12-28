@@ -87,12 +87,12 @@ using .Sessions: SessionStore, TurnRecord,
     get_session_lock!, load_history, append_turn!, save_history,
     list_sessions, session_dir, sanitize_session_key
 
-using .Memory: MemoryStore, MemoryState,
+using .Memory: MemoryStore, MemoryState, get_memory_lock!,
     memory_dir, memory_path, history_path, memory_state_path,
     memory_topics_dir, memory_topic_path, sanitize_topic_slug, list_memory_topics,
     load_memory, save_memory!, load_memory_topic, save_memory_topic!,
     append_memory_note!, append_history!,
-    load_memory_state, save_memory_state!, bound_memory_for_prompt
+    load_memory_state, save_memory_state!, update_memory_state!, bound_memory_for_prompt
 
 using .GlobalMemory:
     GlobalMemoryStore,
@@ -236,12 +236,12 @@ export # ─── Submodules ───
     SessionStore, TurnRecord,
     get_session_lock!, load_history, append_turn!, save_history,
     list_sessions, session_dir, sanitize_session_key,
-    MemoryStore, MemoryState,
+    MemoryStore, MemoryState, get_memory_lock!,
     memory_dir, memory_path, history_path, memory_state_path,
     memory_topics_dir, memory_topic_path, sanitize_topic_slug, list_memory_topics,
     load_memory, save_memory!, load_memory_topic, save_memory_topic!,
     append_memory_note!, append_history!,
-    load_memory_state, save_memory_state!, bound_memory_for_prompt,
+    load_memory_state, save_memory_state!, update_memory_state!, bound_memory_for_prompt,
     GlobalMemoryStore,
     global_memory_path, global_memory_topics_dir, global_memory_topic_path,
     list_global_topics, load_global_memory, save_global_memory!,

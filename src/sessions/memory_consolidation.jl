@@ -5,7 +5,15 @@ using Dates
 using ..Types: InboundMessage, MemoryConsolidationError
 using ..Sessions: TurnRecord
 using ..Memory:
-    MemoryStore, MemoryState, load_memory, save_memory!, append_history!, load_memory_state, save_memory_state!
+    MemoryStore,
+    MemoryState,
+    get_memory_lock!,
+    load_memory,
+    save_memory!,
+    append_history!,
+    load_memory_state,
+    save_memory_state!,
+    update_memory_state!
 using ..LLM: AbstractLLMProvider, chat_completion
 
 export MemoryConsolidatorConfig,
@@ -206,11 +214,9 @@ function consolidate_session_memory!(
             turns,
         )
         new_last = _raw_dump_fallback!(memory_store, session_key, turns, start_index)
-        save_memory_state!(
-            memory_store,
-            session_key,
-            MemoryState(new_last, 0, state.compaction_summary, state.compacted_up_to),
-        )
+        update_memory_state!(memory_store, session_key) do st
+            return MemoryState(new_last, 0, st.compaction_summary, st.compacted_up_to, st.compacted_turn_ids)
+        end
         return (
             consolidated = true,
             reason = :fallback_raw_dump,
@@ -244,11 +250,15 @@ function consolidate_session_memory!(
         end
     catch err
         new_failures = failures + 1
-        save_memory_state!(
-            memory_store,
-            session_key,
-            MemoryState(last, new_failures, state.compaction_summary, state.compacted_up_to),
-        )
+        update_memory_state!(memory_store, session_key) do st
+            return MemoryState(
+                st.last_consolidated,
+                new_failures,
+                st.compaction_summary,
+                st.compacted_up_to,
+                st.compacted_turn_ids,
+            )
+        end
         mce = MemoryConsolidationError(session_key, sprint(showerror, err), new_failures)
         @warn "memory consolidation LLM call failed" session_key=session_key failures=new_failures max_failures=config.max_failures exception=(
             err,
@@ -263,17 +273,46 @@ function consolidate_session_memory!(
         )
     end
 
-    save_memory!(memory_store, session_key, consolidated_memory)
-    append_history!(memory_store, session_key, _render_archive_block(turns, start_index))
-
+    # Coordinate commit with any concurrent live `memory_write` calls that modified
+    # MEMORY.md while the consolidation LLM request was in flight.
     new_last = start_index + length(turns) - 1
-    # Re-load latest compaction fields in case they updated while the LLM call ran
-    latest = load_memory_state(memory_store, session_key)
-    save_memory_state!(
-        memory_store,
-        session_key,
-        MemoryState(new_last, 0, latest.compaction_summary, latest.compacted_up_to),
-    )
+    committed = lock(get_memory_lock!(memory_store, session_key)) do
+        current_memory = load_memory(memory_store, session_key)
+        final_memory = if current_memory == existing_memory
+            consolidated_memory
+        elseif isempty(existing_memory)
+            # File was created/appended while dreaming was in flight — preserve both
+            strip(consolidated_memory) * "\n\n" * strip(current_memory)
+        elseif startswith(current_memory, existing_memory)
+            # Live turn appended note(s) while dreaming was in flight — keep appended delta
+            suffix = strip(current_memory[nextind(current_memory, lastindex(existing_memory)):end])
+            isempty(suffix) ? consolidated_memory : (strip(consolidated_memory) * "\n\n" * suffix)
+        else
+            # Concurrent non-append replacement occurred; defer so we never clobber user/tool edits
+            nothing
+        end
+
+        if final_memory === nothing
+            @warn "memory consolidation skipped commit due to concurrent MEMORY.md replacement; will retry next cycle" session_key=session_key
+            return false
+        end
+
+        save_memory!(memory_store, session_key, final_memory)
+        append_history!(memory_store, session_key, _render_archive_block(turns, start_index))
+        update_memory_state!(memory_store, session_key) do st
+            return MemoryState(new_last, 0, st.compaction_summary, st.compacted_up_to, st.compacted_turn_ids)
+        end
+        return true
+    end
+
+    if !committed
+        return (
+            consolidated = false,
+            reason = :concurrent_modification,
+            token_estimate = token_estimate,
+            last_consolidated = last,
+        )
+    end
 
     return (
         consolidated = true,

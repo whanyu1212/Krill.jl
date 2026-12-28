@@ -7,6 +7,7 @@ using ..Sessions: sanitize_session_key
 
 export MemoryStore,
     MemoryState,
+    get_memory_lock!,
     memory_dir,
     memory_path,
     history_path,
@@ -23,6 +24,7 @@ export MemoryStore,
     append_history!,
     load_memory_state,
     save_memory_state!,
+    update_memory_state!,
     bound_memory_for_prompt
 
 """
@@ -32,32 +34,59 @@ Per-session memory bookkeeping.
 - `last_consolidated`: last archived turn index/offset.
 - `consolidation_failures`: consecutive LLM failures for fallback logic.
 - `compaction_summary`: persisted rolling compaction summary for dropped turns.
-- `compacted_up_to`: number of leading history turns folded into `compaction_summary`.
+- `compacted_up_to`: count of turns folded into `compaction_summary`.
+- `compacted_turn_ids`: exact `message_id` strings of turns already folded into `compaction_summary`.
 """
 struct MemoryState
     last_consolidated::Int
     consolidation_failures::Int
     compaction_summary::String
     compacted_up_to::Int
+    compacted_turn_ids::Vector{String}
 end
 
-MemoryState() = MemoryState(0, 0, "", 0)
-MemoryState(last_consolidated::Int) = MemoryState(last_consolidated, 0, "", 0)
+MemoryState() = MemoryState(0, 0, "", 0, String[])
+MemoryState(last_consolidated::Int) = MemoryState(last_consolidated, 0, "", 0, String[])
 MemoryState(last_consolidated::Int, consolidation_failures::Int) =
-    MemoryState(last_consolidated, consolidation_failures, "", 0)
+    MemoryState(last_consolidated, consolidation_failures, "", 0, String[])
+MemoryState(
+    last_consolidated::Int,
+    consolidation_failures::Int,
+    compaction_summary::String,
+    compacted_up_to::Int,
+) = MemoryState(last_consolidated, consolidation_failures, compaction_summary, compacted_up_to, String[])
 
 """
     MemoryStore(; workspace="workspace")
 
 Persists per-session memory files under:
 `workspace/memory/<sanitized_session_key>/`.
+
+Thread-safe per-session coordination via `get_memory_lock!`.
 """
 struct MemoryStore
     workspace::String
+    locks::Dict{String,ReentrantLock}
+    lock_map_lock::ReentrantLock
 end
 
 function MemoryStore(; workspace::AbstractString = "workspace")
-    return MemoryStore(String(workspace))
+    return MemoryStore(String(workspace), Dict{String,ReentrantLock}(), ReentrantLock())
+end
+
+"""
+    get_memory_lock!(store, session_key) -> ReentrantLock
+
+Get or create the per-session lock protecting `MEMORY.md` and `state.json`
+against concurrent writes between live turns and async consolidation.
+"""
+function get_memory_lock!(store::MemoryStore, session_key::AbstractString)
+    key = sanitize_session_key(session_key)
+    lock(store.lock_map_lock) do
+        return get!(store.locks, key) do
+            ReentrantLock()
+        end
+    end
 end
 
 """
@@ -139,9 +168,11 @@ end
 Read `MEMORY.md` for a session. Returns an empty string if missing.
 """
 function load_memory(store::MemoryStore, session_key::AbstractString)
-    path = memory_path(store, session_key)
-    isfile(path) || return ""
-    return read(path, String)
+    return lock(get_memory_lock!(store, session_key)) do
+        path = memory_path(store, session_key)
+        isfile(path) || return ""
+        return read(path, String)
+    end
 end
 
 """
@@ -150,9 +181,11 @@ end
 Overwrite a session's `MEMORY.md`.
 """
 function save_memory!(store::MemoryStore, session_key::AbstractString, content::AbstractString)
-    path = memory_path(store, session_key)
-    open(path, "w") do io
-        write(io, String(content))
+    lock(get_memory_lock!(store, session_key)) do
+        path = memory_path(store, session_key)
+        open(path, "w") do io
+            write(io, String(content))
+        end
     end
     return nothing
 end
@@ -180,9 +213,11 @@ function save_memory_topic!(
     topic::AbstractString,
     content::AbstractString,
 )
-    path = memory_topic_path(store, session_key, topic)
-    open(path, "w") do io
-        write(io, String(content))
+    lock(get_memory_lock!(store, session_key)) do
+        path = memory_topic_path(store, session_key, topic)
+        open(path, "w") do io
+            write(io, String(content))
+        end
     end
     return nothing
 end
@@ -201,14 +236,16 @@ function append_memory_note!(
 )
     text = strip(String(note))
     isempty(text) && throw(ArgumentError("memory note cannot be empty"))
-    path = topic === nothing ? memory_path(store, session_key) : memory_topic_path(store, session_key, topic)
-    has_content = isfile(path) && filesize(path) > 0
-    date_tag = Dates.format(timestamp, dateformat"yyyy-mm-dd")
-    open(path, "a") do io
-        has_content && println(io)
-        println(io, "- [", date_tag, "] ", text)
+    return lock(get_memory_lock!(store, session_key)) do
+        path = topic === nothing ? memory_path(store, session_key) : memory_topic_path(store, session_key, topic)
+        has_content = isfile(path) && filesize(path) > 0
+        date_tag = Dates.format(timestamp, dateformat"yyyy-mm-dd")
+        open(path, "a") do io
+            has_content && println(io)
+            println(io, "- [", date_tag, "] ", text)
+        end
+        return path
     end
-    return path
 end
 
 """
@@ -225,23 +262,20 @@ function append_history!(
     text = strip(String(entry))
     isempty(text) && return nothing
 
-    path = history_path(store, session_key)
-    has_content = isfile(path) && filesize(path) > 0
-    open(path, "a") do io
-        has_content && println(io)
-        println(io, "## ", string(timestamp))
-        println(io)
-        println(io, text)
+    lock(get_memory_lock!(store, session_key)) do
+        path = history_path(store, session_key)
+        has_content = isfile(path) && filesize(path) > 0
+        open(path, "a") do io
+            has_content && println(io)
+            println(io, "## ", string(timestamp))
+            println(io)
+            println(io, text)
+        end
     end
     return nothing
 end
 
-"""
-    load_memory_state(store, session_key) -> MemoryState
-
-Load memory state for a session. Missing or invalid files return defaults.
-"""
-function load_memory_state(store::MemoryStore, session_key::AbstractString)
+function _load_memory_state_unlocked(store::MemoryStore, session_key::AbstractString)
     path = memory_state_path(store, session_key)
     isfile(path) || return MemoryState()
     try
@@ -252,19 +286,19 @@ function load_memory_state(store::MemoryStore, session_key::AbstractString)
             haskey(obj, :compaction_summary) && obj[:compaction_summary] !== nothing ?
             String(obj[:compaction_summary]) : ""
         compacted_up_to = max(0, Int(haskey(obj, :compacted_up_to) ? obj[:compacted_up_to] : 0))
-        return MemoryState(last, failures, summary, compacted_up_to)
+        compacted_ids = if haskey(obj, :compacted_turn_ids) && obj[:compacted_turn_ids] !== nothing
+            String[String(x) for x in obj[:compacted_turn_ids]]
+        else
+            String[]
+        end
+        return MemoryState(last, failures, summary, compacted_up_to, compacted_ids)
     catch e
         @debug "Failed to load memory state, using defaults" path exception=e
         return MemoryState()
     end
 end
 
-"""
-    save_memory_state!(store, session_key, state)
-
-Persist per-session memory state metadata.
-"""
-function save_memory_state!(store::MemoryStore, session_key::AbstractString, state::MemoryState)
+function _save_memory_state_unlocked!(store::MemoryStore, session_key::AbstractString, state::MemoryState)
     state.last_consolidated < 0 && throw(ArgumentError("last_consolidated must be >= 0"))
     state.consolidation_failures < 0 && throw(ArgumentError("consolidation_failures must be >= 0"))
     state.compacted_up_to < 0 && throw(ArgumentError("compacted_up_to must be >= 0"))
@@ -274,11 +308,52 @@ function save_memory_state!(store::MemoryStore, session_key::AbstractString, sta
         "consolidation_failures" => state.consolidation_failures,
         "compaction_summary" => state.compaction_summary,
         "compacted_up_to" => state.compacted_up_to,
+        "compacted_turn_ids" => state.compacted_turn_ids,
     )
     open(path, "w") do io
         write(io, JSON3.write(payload))
     end
     return nothing
+end
+
+"""
+    load_memory_state(store, session_key) -> MemoryState
+
+Load memory state for a session. Missing or invalid files return defaults.
+"""
+function load_memory_state(store::MemoryStore, session_key::AbstractString)
+    return lock(get_memory_lock!(store, session_key)) do
+        return _load_memory_state_unlocked(store, session_key)
+    end
+end
+
+"""
+    save_memory_state!(store, session_key, state)
+
+Persist per-session memory state metadata.
+"""
+function save_memory_state!(store::MemoryStore, session_key::AbstractString, state::MemoryState)
+    lock(get_memory_lock!(store, session_key)) do
+        _save_memory_state_unlocked!(store, session_key, state)
+    end
+    return nothing
+end
+
+"""
+    update_memory_state!(fn, store, session_key) -> MemoryState
+
+Atomically reload the latest `MemoryState` under the per-session memory lock,
+apply `fn(state) -> new_state`, persist `new_state`, and return it.
+Prevents overlapping compaction and async consolidation writers from clobbering
+each other's bookkeeping fields.
+"""
+function update_memory_state!(fn::Function, store::MemoryStore, session_key::AbstractString)
+    return lock(get_memory_lock!(store, session_key)) do
+        current = _load_memory_state_unlocked(store, session_key)
+        updated = fn(current)::MemoryState
+        _save_memory_state_unlocked!(store, session_key, updated)
+        return updated
+    end
 end
 
 """
