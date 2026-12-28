@@ -15,14 +15,6 @@ function _reasoning_effort_from(reasoning)
     return nothing
 end
 
-"""
-    chat_completion(provider, input; kwargs...) -> LLMResponse
-
-Call OpenAI's `POST /v1/responses` endpoint.
-`input` should be either a string or a Responses API input message array.
-
-Reference: https://platform.openai.com/docs/api-reference/responses
-"""
 function _sanitize_responses_input_for_openai(input)
     input isa AbstractVector || return input
     changed = false
@@ -64,6 +56,14 @@ function _sanitize_responses_input_for_openai(input)
     return changed ? out : input
 end
 
+"""
+    chat_completion(provider, input; kwargs...) -> LLMResponse
+
+Call OpenAI's `POST /v1/responses` endpoint.
+`input` should be either a string or a Responses API input message array.
+
+Reference: https://platform.openai.com/docs/api-reference/responses
+"""
 function chat_completion(
     provider::OpenAIProvider,
     input;

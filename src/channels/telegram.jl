@@ -810,16 +810,6 @@ end
 # Normalizer: raw Telegram update -> InboundMessage
 # ---------------------------------------------------------------------------
 
-"""
-    normalize_update(update) -> Union{InboundMessage, Nothing}
-
-Convert a raw Telegram update (dict-like object from `get_updates`) into an
-[`InboundMessage`](@ref). Returns `nothing` if the update contains no
-recognizable message (e.g. non-message update types).
-
-Session key format: `telegram:<chat_id>` for private chats,
-`telegram:<chat_id>:topic:<thread_id>` for topic-enabled groups.
-"""
 function _extract_media_parts(msg)
     parts = ContentPart[]
 
@@ -887,6 +877,16 @@ function _extract_media_parts(msg)
     return parts
 end
 
+"""
+    normalize_update(update) -> Union{InboundMessage, Nothing}
+
+Convert a raw Telegram update (dict-like object from `get_updates`) into an
+[`InboundMessage`](@ref). Returns `nothing` if the update contains no
+recognizable message (e.g. non-message update types).
+
+Session key format: `telegram:<chat_id>` for private chats,
+`telegram:<chat_id>:topic:<thread_id>` for topic-enabled groups.
+"""
 function normalize_update(update)
     # Handle callback_query (inline keyboard button press)
     if haskey(update, :callback_query)
