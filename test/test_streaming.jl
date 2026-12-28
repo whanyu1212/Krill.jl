@@ -180,6 +180,92 @@
         end
         @test err isa OpenAIAPIError
         @test err.retriable === true
+
+        # Truncated text-only stream (no [DONE] and no finish_reason) must fail instead of returning partial text
+        sse_trunc_text =
+            "data: " *
+            JSON3.write(
+                Dict(
+                    "id" => "chatcmpl_partial",
+                    "choices" => Any[Dict("index" => 0, "delta" => Dict("content" => "Halfway "))],
+                ),
+            ) * "\n\n"
+        p4 = OpenAICompatProvider(
+            base_url = "https://api.x.ai/v1",
+            model = "grok-4",
+            api_key = "xai-key",
+            request = (m, u, h, b) -> HTTP.Response(200, ["Content-Type" => "text/event-stream"], sse_trunc_text),
+            max_retries = 0,
+        )
+        err_partial = try
+            chat_completion(p4, "partial"; stream = true)
+            nothing
+        catch e
+            e
+        end
+        @test err_partial isa OpenAIAPIError
+        @test err_partial.retriable === true
+
+        # Truncated tool-name-only stream (no [DONE] and no finish_reason) must NOT emit an empty-args tool call
+        sse_trunc_tool_name =
+            "data: " *
+            JSON3.write(
+                Dict(
+                    "id" => "chatcmpl_partial_tc",
+                    "choices" => Any[
+                        Dict(
+                        "index" => 0,
+                        "delta" => Dict(
+                            "tool_calls" => Any[
+                                Dict(
+                                "index" => 0,
+                                "id" => "call_trunc",
+                                "type" => "function",
+                                "function" => Dict("name" => "delete_file", "arguments" => ""),
+                            ),
+                            ],
+                        ),
+                    ),
+                    ],
+                ),
+            ) * "\n\n"
+        p5 = OpenAICompatProvider(
+            base_url = "https://api.x.ai/v1",
+            model = "grok-4",
+            api_key = "xai-key",
+            request = (m, u, h, b) ->
+                HTTP.Response(200, ["Content-Type" => "text/event-stream"], sse_trunc_tool_name),
+            max_retries = 0,
+        )
+        err_tc = try
+            chat_completion(p5, "partial tc"; stream = true)
+            nothing
+        catch e
+            e
+        end
+        @test err_tc isa OpenAIAPIError
+        @test err_tc.retriable === true
+
+        # Stream ending with finish_reason="stop" (without trailing [DONE]) is accepted as complete
+        sse_finish_reason =
+            "data: " *
+            JSON3.write(
+                Dict(
+                    "id" => "chatcmpl_fr",
+                    "choices" =>
+                        Any[Dict("index" => 0, "delta" => Dict("content" => "Done!"), "finish_reason" => "stop")],
+                ),
+            ) * "\n\n"
+        p6 = OpenAICompatProvider(
+            base_url = "https://api.x.ai/v1",
+            model = "grok-4",
+            api_key = "xai-key",
+            request = (m, u, h, b) ->
+                HTTP.Response(200, ["Content-Type" => "text/event-stream"], sse_finish_reason),
+            max_retries = 0,
+        )
+        r6 = chat_completion(p6, "ok"; stream = true)
+        @test r6.text == "Done!"
     end
 
     @testset "GeminiProvider streams SSE deltas via streamGenerateContent?alt=sse" begin
@@ -209,6 +295,7 @@
                             "responseId" => "gem_s1",
                             "candidates" => Any[
                                 Dict(
+                                "finishReason" => "STOP",
                                 "content" => Dict(
                                     "role" => "model",
                                     "parts" => Any[Dict("text" => "Part 2")],
@@ -242,6 +329,33 @@
         @test resp.text == "Part 1 Part 2"
         @test resp.response_id == "gem_s1"
         @test resp.usage !== nothing && resp.usage.total_tokens == 18
+
+        # Truncated Gemini SSE without finishReason or [DONE] raises retriable OpenAIAPIError
+        sse_gem_trunc =
+            "data: " *
+            JSON3.write(
+                Dict(
+                    "responseId" => "gem_trunc",
+                    "candidates" => Any[
+                        Dict("content" => Dict("role" => "model", "parts" => Any[Dict("text" => "Cut off")])),
+                    ],
+                ),
+            ) * "\n\n"
+        p_gem_trunc = GeminiProvider(
+            api_key = "gem-key",
+            base_url = "https://example.gemini.test/v1beta",
+            model = "gemini-2.5-flash",
+            request = (m, u, h, b) -> HTTP.Response(200, ["Content-Type" => "text/event-stream"], sse_gem_trunc),
+            max_retries = 0,
+        )
+        gem_err = try
+            chat_completion(p_gem_trunc, "hello"; stream = true, on_delta = _ -> nothing)
+            nothing
+        catch e
+            e
+        end
+        @test gem_err isa OpenAIAPIError
+        @test gem_err.retriable === true
     end
 
     @testset "CodexProvider emits on_delta live on continuation turn after tool call" begin
@@ -728,5 +842,63 @@ end
         finally
             close(server)
         end
+    end
+
+    @testset "LiveTurnStream throttles failed sends and edits with backoff" begin
+        # 1. Failed initial send must not retry on every subsequent delta inside backoff window
+        init_attempts = Ref(0)
+        mock_fail_init = function (method, url, headers, body)
+            init_attempts[] += 1
+            return HTTP.Response(
+                429,
+                JSON3.write(Dict("ok" => false, "error_code" => 429, "description" => "Too Many Requests")),
+            )
+        end
+        ch_fail_init = TelegramChannel(TelegramClient("tok"; request = mock_fail_init))
+        s1 = LiveTurnStream(ch_fail_init, "42"; min_edit_interval_s = 0.5)
+        on_text_delta!(s1, "a")
+        on_text_delta!(s1, "b")
+        on_text_delta!(s1, "c")
+        @test init_attempts[] == 1
+        @test s1.consecutive_failures == 1
+        @test stream_message_id(s1) === nothing
+
+        # 2. Failed edit_direct must throttle subsequent rapid deltas, then reset consecutive_failures on recovery
+        edit_attempts = Ref(0)
+        should_fail_edit = Ref(true)
+        mock_flaky_edit = function (method, url, headers, body)
+            endpoint = last(split(url, '/'))
+            if endpoint == "sendMessage"
+                return HTTP.Response(200, JSON3.write(Dict("ok" => true, "result" => Dict("message_id" => 99))))
+            end
+            edit_attempts[] += 1
+            if should_fail_edit[]
+                return HTTP.Response(
+                    429,
+                    JSON3.write(Dict("ok" => false, "error_code" => 429, "description" => "Too Many Requests")),
+                )
+            end
+            return HTTP.Response(200, JSON3.write(Dict("ok" => true, "result" => Dict("message_id" => 99))))
+        end
+        ch_flaky = TelegramChannel(TelegramClient("tok"; request = mock_flaky_edit))
+        s2 = LiveTurnStream(ch_flaky, "42"; min_edit_interval_s = 0.2)
+        on_text_delta!(s2, "start ")
+        @test stream_message_id(s2) == "99"
+        # Advance last_edit_time into the past so the next delta attempts an edit that fails with 429
+        s2.last_edit_time -= 5.0
+        on_text_delta!(s2, "fail1 ")
+        @test edit_attempts[] == 1
+        @test s2.consecutive_failures == 1
+        # Rapid subsequent deltas inside the failure backoff window must NOT issue additional failing HTTP edits
+        on_text_delta!(s2, "suppressed1 ")
+        on_text_delta!(s2, "suppressed2 ")
+        @test edit_attempts[] == 1
+
+        # Once backoff elapses and edit succeeds, consecutive_failures resets to 0
+        should_fail_edit[] = false
+        s2.last_edit_time -= 5.0
+        on_text_delta!(s2, "recovered!")
+        @test edit_attempts[] == 2
+        @test s2.consecutive_failures == 0
     end
 end

@@ -76,6 +76,7 @@ mutable struct LiveTurnStream
     tool_steps::Vector{NamedTuple{(:name, :summary, :status, :duration_ms),Tuple{String,String,Symbol,Int}}}
     text_buf::IOBuffer
     last_edit_time::Float64
+    consecutive_failures::Int
     last_rendered::String
     min_edit_interval_s::Float64
     max_preview_chars::Int
@@ -101,6 +102,7 @@ function LiveTurnStream(
         NamedTuple{(:name, :summary, :status, :duration_ms),Tuple{String,String,Symbol,Int}}[],
         IOBuffer(),
         0.0,
+        0,
         "",
         Float64(min_edit_interval_s),
         max_preview_chars,
@@ -178,34 +180,51 @@ function stream_message_id(stream::LiveTurnStream)
     end
 end
 
+function _effective_edit_interval(stream::LiveTurnStream)
+    stream.consecutive_failures <= 0 && return stream.min_edit_interval_s
+    base = max(stream.min_edit_interval_s, 0.5)
+    factor = min(8, 1 << (stream.consecutive_failures - 1))
+    return base * factor
+end
+
 function _flush_unlocked!(stream::LiveTurnStream; force::Bool = false, now_s::Float64 = time())
     supports_editing(stream.channel) || return nothing
     rendered = _render_preview_unlocked(stream)
     isempty(rendered) && return nothing
     rendered == stream.last_rendered && return nothing
 
-    if !force && stream.message_id !== nothing && (now_s - stream.last_edit_time) < stream.min_edit_interval_s
-        return nothing
+    if stream.last_edit_time > 0.0
+        if stream.consecutive_failures > 0
+            (now_s - stream.last_edit_time) < _effective_edit_interval(stream) && return nothing
+        elseif !force
+            (now_s - stream.last_edit_time) < stream.min_edit_interval_s && return nothing
+        end
     end
 
     if stream.message_id === nothing
         res = try
             send_direct(stream.channel, stream.chat_id, rendered; parse_mode = nothing)
         catch e
-            @debug "Live stream initial send failed" chat_id=stream.chat_id exception=e
+            stream.last_edit_time = now_s
+            stream.consecutive_failures += 1
+            @debug "Live stream initial send failed" chat_id=stream.chat_id failures=stream.consecutive_failures exception=e
             return nothing
         end
         mid = extract_message_id(stream.channel, res)
         stream.message_id = mid
         stream.last_rendered = rendered
         stream.last_edit_time = now_s
+        stream.consecutive_failures = 0
     else
         try
             edit_direct(stream.channel, stream.chat_id, stream.message_id, rendered; parse_mode = nothing)
             stream.last_rendered = rendered
             stream.last_edit_time = now_s
+            stream.consecutive_failures = 0
         catch e
-            @debug "Live stream edit failed" chat_id=stream.chat_id message_id=stream.message_id exception=e
+            stream.last_edit_time = now_s
+            stream.consecutive_failures += 1
+            @debug "Live stream edit failed" chat_id=stream.chat_id message_id=stream.message_id failures=stream.consecutive_failures exception=e
         end
     end
     return nothing

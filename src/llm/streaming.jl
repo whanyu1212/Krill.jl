@@ -86,6 +86,7 @@ mutable struct _ChatSSEParser
     usage::Union{Nothing,LLMUsage}
     saw_sse_event::Bool
     saw_done::Bool
+    saw_finish_reason::Bool
     emitted_delta::Bool
 end
 
@@ -104,6 +105,7 @@ function _ChatSSEParser(
         IOBuffer(),
         Dict{Int,Dict{String,Any}}(),
         nothing,
+        false,
         false,
         false,
         false,
@@ -139,6 +141,10 @@ function _process_chat_sse_event!(p::_ChatSSEParser, raw_data::String)
     choices = parsed[:choices]
     isempty(choices) && return nothing
     choice = choices[1]
+    if haskey(choice, :finish_reason) && choice[:finish_reason] !== nothing &&
+       !isempty(strip(string(choice[:finish_reason])))
+        p.saw_finish_reason = true
+    end
     haskey(choice, :delta) || return nothing
     delta = choice[:delta]
     delta isa AbstractDict || return nothing
@@ -211,6 +217,8 @@ function _finish_sse(p::_ChatSSEParser)
 
     p.saw_sse_event ||
         throw(OpenAIAPIError(p.endpoint_label, "No valid SSE events in chat/completions stream", 0, true))
+    (p.saw_done || p.saw_finish_reason) ||
+        throw(OpenAIAPIError(p.endpoint_label, "Chat Completions SSE stream ended before completion", 0, true))
 
     calls = LLMToolCall[]
     for idx in sort(collect(keys(p.tool_calls_by_idx)))
@@ -255,6 +263,8 @@ mutable struct _GeminiSSEParser
     tool_calls::Vector{LLMToolCall}
     usage::Union{Nothing,LLMUsage}
     saw_sse_event::Bool
+    saw_done::Bool
+    saw_finish_reason::Bool
     emitted_delta::Bool
 end
 
@@ -276,11 +286,17 @@ function _GeminiSSEParser(
         nothing,
         false,
         false,
+        false,
+        false,
     )
 end
 
 function _process_gemini_sse_event!(p::_GeminiSSEParser, raw_data::String)
-    (isempty(raw_data) || raw_data == "[DONE]") && return nothing
+    isempty(raw_data) && return nothing
+    if raw_data == "[DONE]"
+        p.saw_done = true
+        return nothing
+    end
     parsed = try
         JSON3.read(raw_data)
     catch _
@@ -305,6 +321,10 @@ function _process_gemini_sse_event!(p::_GeminiSSEParser, raw_data::String)
 
     haskey(parsed, :candidates) || return nothing
     for candidate in parsed[:candidates]
+        if haskey(candidate, :finishReason) && candidate[:finishReason] !== nothing &&
+           !isempty(strip(string(candidate[:finishReason])))
+            p.saw_finish_reason = true
+        end
         haskey(candidate, :content) || continue
         content = candidate[:content]
         haskey(content, :parts) || continue
@@ -367,6 +387,8 @@ function _finish_sse(p::_GeminiSSEParser)
     end
 
     p.saw_sse_event || throw(OpenAIAPIError(p.endpoint_label, "No valid SSE events in Gemini stream", 0, true))
+    (p.saw_done || p.saw_finish_reason) ||
+        throw(OpenAIAPIError(p.endpoint_label, "Gemini SSE stream ended before completion", 0, true))
 
     raw_doc = Dict{String,Any}(
         "candidates" =>
