@@ -75,7 +75,7 @@ Ensure you have a local `.env` with your bot and provider secrets (`TELEGRAM_BOT
 
 ### 2. One-Time GCP Initialization
 
-Enables required APIs, creates the Artifact Registry repository, provisions `krill-vm-sa`, and adds the IAP-only SSH firewall rule:
+Enables required APIs, creates the Artifact Registry repository, provisions `krill-vm-sa`, and enforces IAP-only SSH on the `krill-vm` tag (`krill-allow-iap-ssh` at priority 1000 + `krill-deny-public-ssh` at priority 1010 to override GCP's `default-allow-ssh`):
 
 ```bash
 make vm-init

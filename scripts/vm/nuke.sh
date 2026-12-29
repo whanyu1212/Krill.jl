@@ -20,7 +20,7 @@ NUKE_ALL="${NUKE_ALL:-0}"
 printf 'The following GCP resources in project "%s" will be PERMANENTLY DELETED:\n' "${GCP_PROJECT}"
 printf '  - Compute Engine VM:   %s (%s)\n' "${VM_NAME}" "${VM_ZONE}"
 printf '  - Persistent disk:     %s (%s) [ALL memory, sessions, workspaces, CLI auth]\n' "${VM_DATA_DISK_NAME}" "${VM_ZONE}"
-printf '  - IAP firewall rule:   %s\n' "${VM_FIREWALL_RULE}"
+printf '  - Firewall rules:      %s, %s\n' "${VM_FIREWALL_RULE}" "${VM_DENY_SSH_FIREWALL_RULE}"
 if [[ "${NUKE_ALL}" == "1" ]]; then
     printf '  - Service account:     %s\n' "${SA_EMAIL}"
     printf '  - Artifact Registry:   %s (%s)\n' "${AR_REPO}" "${VM_REGION}"
@@ -54,15 +54,17 @@ else
     ok "Persistent disk '${VM_DATA_DISK_NAME}' not found (already deleted)."
 fi
 
-if gcloud compute firewall-rules describe "${VM_FIREWALL_RULE}" \
-    --project="${GCP_PROJECT}" >/dev/null 2>&1; then
-    log "Deleting firewall rule '${VM_FIREWALL_RULE}'..."
-    gcloud compute firewall-rules delete "${VM_FIREWALL_RULE}" \
-        --project="${GCP_PROJECT}" \
-        --quiet
-else
-    ok "Firewall rule '${VM_FIREWALL_RULE}' not found (already deleted)."
-fi
+for fw_rule in "${VM_FIREWALL_RULE}" "${VM_DENY_SSH_FIREWALL_RULE}"; do
+    if gcloud compute firewall-rules describe "${fw_rule}" \
+        --project="${GCP_PROJECT}" >/dev/null 2>&1; then
+        log "Deleting firewall rule '${fw_rule}'..."
+        gcloud compute firewall-rules delete "${fw_rule}" \
+            --project="${GCP_PROJECT}" \
+            --quiet
+    else
+        ok "Firewall rule '${fw_rule}' not found (already deleted)."
+    fi
+done
 
 if [[ "${NUKE_ALL}" == "1" ]]; then
     if gcloud iam service-accounts describe "${SA_EMAIL}" \

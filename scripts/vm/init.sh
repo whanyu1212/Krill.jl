@@ -64,19 +64,40 @@ if [[ -n "${SECRET_MANAGER_SECRET}" ]]; then
         --condition=None >/dev/null
 fi
 
-log "Ensuring IAP SSH firewall rule '${VM_FIREWALL_RULE}' (no public port 22)..."
-if ! gcloud compute firewall-rules describe "${VM_FIREWALL_RULE}" \
-    --project="${GCP_PROJECT}" >/dev/null 2>&1; then
-    gcloud compute firewall-rules create "${VM_FIREWALL_RULE}" \
-        --project="${GCP_PROJECT}" \
-        --direction=INGRESS \
-        --action=ALLOW \
-        --rules=tcp:22 \
-        --source-ranges=35.235.240.0/20 \
-        --target-tags="${VM_NETWORK_TAG}" \
-        --description="Allow SSH to Krill VM exclusively through Google Identity-Aware Proxy"
+if [[ "${USE_IAP}" == "1" ]]; then
+    log "Ensuring IAP SSH allow rule '${VM_FIREWALL_RULE}' (priority 1000)..."
+    if ! gcloud compute firewall-rules describe "${VM_FIREWALL_RULE}" \
+        --project="${GCP_PROJECT}" >/dev/null 2>&1; then
+        gcloud compute firewall-rules create "${VM_FIREWALL_RULE}" \
+            --project="${GCP_PROJECT}" \
+            --priority=1000 \
+            --direction=INGRESS \
+            --action=ALLOW \
+            --rules=tcp:22 \
+            --source-ranges=35.235.240.0/20 \
+            --target-tags="${VM_NETWORK_TAG}" \
+            --description="Allow SSH to Krill VM exclusively through Google Identity-Aware Proxy"
+    else
+        ok "Firewall rule '${VM_FIREWALL_RULE}' already exists."
+    fi
+
+    log "Ensuring public SSH deny rule '${VM_DENY_SSH_FIREWALL_RULE}' (priority 1010, overrides default-allow-ssh)..."
+    if ! gcloud compute firewall-rules describe "${VM_DENY_SSH_FIREWALL_RULE}" \
+        --project="${GCP_PROJECT}" >/dev/null 2>&1; then
+        gcloud compute firewall-rules create "${VM_DENY_SSH_FIREWALL_RULE}" \
+            --project="${GCP_PROJECT}" \
+            --priority=1010 \
+            --direction=INGRESS \
+            --action=DENY \
+            --rules=tcp:22 \
+            --source-ranges=0.0.0.0/0 \
+            --target-tags="${VM_NETWORK_TAG}" \
+            --description="Block direct public SSH to Krill VM so port 22 is reachable only via IAP"
+    else
+        ok "Firewall rule '${VM_DENY_SSH_FIREWALL_RULE}' already exists."
+    fi
 else
-    ok "Firewall rule '${VM_FIREWALL_RULE}' already exists."
+    warn "USE_IAP=0: skipping IAP-only SSH firewall rules (direct public SSH allowed if default-allow-ssh is enabled)."
 fi
 
 if command -v docker >/dev/null 2>&1; then

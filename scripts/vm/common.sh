@@ -58,6 +58,7 @@ VM_DATA_DEVICE_NAME="${VM_DATA_DEVICE_NAME:-krill-data}"
 VM_SA_NAME="${VM_SA_NAME:-krill-vm-sa}"
 VM_NETWORK_TAG="${VM_NETWORK_TAG:-krill-vm}"
 VM_FIREWALL_RULE="${VM_FIREWALL_RULE:-krill-allow-iap-ssh}"
+VM_DENY_SSH_FIREWALL_RULE="${VM_DENY_SSH_FIREWALL_RULE:-krill-deny-public-ssh}"
 
 AR_REPO="${AR_REPO:-krill}"
 IMAGE_NAME="${IMAGE_NAME:-krill-vm}"
