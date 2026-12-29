@@ -15,6 +15,8 @@ function register_builtin_tools!(
     send_message_fn::Union{Nothing,Function} = nothing,
     send_media_fn::Union{Nothing,Function} = nothing,
     max_media_bytes::Int = 20 * 1024 * 1024,
+    max_read_bytes::Int = _DEFAULT_MAX_READ_BYTES,
+    max_read_output_chars::Int = _DEFAULT_MAX_READ_OUTPUT_CHARS,
     restrict_to_workspace::Bool = false,
     enable_claude_code::Bool = false,
     claude_code_model::String = "sonnet",
@@ -34,10 +36,18 @@ function register_builtin_tools!(
 )
     exec_timeout_s > 0 || throw(ArgumentError("exec_timeout_s must be > 0"))
     web_search_max_results > 0 || throw(ArgumentError("web_search_max_results must be > 0"))
+    max_read_bytes > 0 || throw(ArgumentError("max_read_bytes must be > 0"))
+    max_read_output_chars > 0 || throw(ArgumentError("max_read_output_chars must be > 0"))
 
     defs = ToolDef[]
 
-    _register_file_tools!(defs, workspace, restrict_to_workspace)
+    _register_file_tools!(
+        defs,
+        workspace,
+        restrict_to_workspace;
+        max_read_bytes = max_read_bytes,
+        max_read_output_chars = max_read_output_chars,
+    )
     _register_web_tools!(defs)
     _register_integration_tools!(
         defs,
@@ -75,7 +85,13 @@ end
 
 # ─── File tools ──────────────────────────────────────────────────────
 
-function _register_file_tools!(defs::Vector{ToolDef}, workspace, restrict_to_workspace)
+function _register_file_tools!(
+    defs::Vector{ToolDef},
+    workspace,
+    restrict_to_workspace;
+    max_read_bytes::Int = _DEFAULT_MAX_READ_BYTES,
+    max_read_output_chars::Int = _DEFAULT_MAX_READ_OUTPUT_CHARS,
+)
     push!(
         defs,
         ToolDef(
@@ -90,7 +106,13 @@ function _register_file_tools!(defs::Vector{ToolDef}, workspace, restrict_to_wor
                 ),
                 "required" => Any["path"],
             ),
-            execute = args -> _read_file_impl(args, workspace; restrict_to_workspace = restrict_to_workspace),
+            execute = args -> _read_file_impl(
+                args,
+                workspace;
+                restrict_to_workspace = restrict_to_workspace,
+                max_read_bytes = max_read_bytes,
+                max_read_output_chars = max_read_output_chars,
+            ),
         ),
     )
 

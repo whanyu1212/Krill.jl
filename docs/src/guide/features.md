@@ -331,6 +331,8 @@ Users can send slash commands directly in the chat. These are handled by the ses
 | `/new` | Clear the session history and start fresh |
 | `/stop` | Interrupt the currently running LLM task |
 | `/remember <fact>` | Save a fact to the user's global memory profile (see [Memory & Long Context](memory.md)) |
+| `/profile [name]` | List available tool profiles or switch this session's loadout (`full`, `coding`, `research`, `minimal`, or custom) |
+| `/tools [allow\|deny <pattern> \| reset]` | Inspect or override per-session tool permissions (persisted across restarts) |
 
 ## Memory & Long Context
 
@@ -442,6 +444,4 @@ Krill converts markdown to Telegram HTML before sending — bold, italic, strike
 ### Current boundaries
 
 - Telegram and Discord only — Slack and WhatsApp are on the [Roadmap](../notes/roadmap.md)
-- No native Anthropic Messages API provider yet (OpenAI, Gemini, Codex OAuth, and OpenAI-compatible endpoints are supported)
-- Entry points enable all configured tools globally — per-session tool profiles and allowlists are planned
 - `context/` is a plain directory, not a versioned or migrated store

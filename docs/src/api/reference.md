@@ -22,10 +22,35 @@ Krill.SubagentConfig
 Krill.ClawHubConfig
 Krill.StreamingConfig
 Krill.MultimodalConfig
+Krill.RateLimitConfig
+Krill.ToolPolicyConfig
 Krill.KrillConfig
 Krill.load_config
 Krill.make_provider
 Krill.start_agent!
+```
+
+## Guardrails, Rate Limiting & Tool Policies
+
+```@docs
+Krill.SessionRateLimiter
+Krill.check_rate_limit!
+Krill.rate_limit_key
+Krill.reset_rate_limit!
+Krill.ToolProfile
+Krill.BUILTIN_TOOL_PROFILES
+Krill.SessionToolPolicy
+Krill.ToolPolicyStore
+Krill.tool_pattern_match
+Krill.is_tool_allowed
+Krill.filter_allowed_tools
+Krill.get_session_policy
+Krill.set_session_profile!
+Krill.allow_session_tool!
+Krill.deny_session_tool!
+Krill.reset_session_policy!
+Krill.effective_allowed_tools
+Krill.list_tool_profiles
 ```
 
 ## Runtime

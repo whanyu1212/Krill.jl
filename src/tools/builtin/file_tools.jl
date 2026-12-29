@@ -2,6 +2,8 @@ function _read_file_impl(
     args::Dict{String,Any},
     workspace::AbstractString;
     restrict_to_workspace::Bool,
+    max_read_bytes::Int = _DEFAULT_MAX_READ_BYTES,
+    max_read_output_chars::Int = _DEFAULT_MAX_READ_OUTPUT_CHARS,
 )
     path = get(args, "path", nothing)
     path isa AbstractString || return "Error: `path` must be a string"
@@ -12,6 +14,15 @@ function _read_file_impl(
         return "Error: $(sprint(showerror, e))"
     end
     isfile(resolved) || return "Error: File not found: $(path)"
+
+    fsize = try
+        Int(filesize(resolved))
+    catch e
+        return "Error inspecting file: $(sprint(showerror, e))"
+    end
+    if max_read_bytes > 0 && fsize > max_read_bytes
+        return "Error: File $(path) ($(fsize) bytes) exceeds max_read_bytes=$(max_read_bytes). Use a narrower tool or increase max_read_bytes."
+    end
 
     content = try
         read(resolved, String)
@@ -41,11 +52,33 @@ function _read_file_impl(
     start_idx = offset
     end_idx = min(total, start_idx + limit - 1)
     out_lines = String[]
+    char_count = 0
+    truncated_by_chars = false
+    last_included = start_idx - 1
+
     for idx in start_idx:end_idx
-        push!(out_lines, "$(idx)| $(lines[idx])")
+        formatted = "$(idx)| $(lines[idx])"
+        line_len = length(formatted)
+        projected = char_count + (isempty(out_lines) ? 0 : 1) + line_len
+        if max_read_output_chars > 0 && projected > max_read_output_chars
+            remaining = max_read_output_chars - char_count - (isempty(out_lines) ? 0 : 1)
+            if isempty(out_lines) && remaining > 0
+                push!(out_lines, String(first(formatted, remaining)) * "…")
+                last_included = idx
+            end
+            truncated_by_chars = true
+            break
+        end
+        push!(out_lines, formatted)
+        char_count = projected
+        last_included = idx
     end
 
-    suffix = if end_idx < total
+    suffix = if truncated_by_chars
+        shown_end = max(start_idx, last_included)
+        next_offset = min(total, shown_end + 1)
+        "(Output truncated at $(max_read_output_chars) chars; showing lines $(start_idx)-$(shown_end) of $(total). Use offset=$(next_offset) to continue.)"
+    elseif end_idx < total
         "(Showing lines $(start_idx)-$(end_idx) of $(total). Use offset=$(end_idx + 1) to continue.)"
     else
         "(End of file - $(total) lines total)"

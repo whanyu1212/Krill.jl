@@ -10,6 +10,7 @@ include("transport/durable_queue.jl")
 
 # ─── Sessions & memory ───────────────────────────────────────────
 include("sessions/sessions.jl")
+include("sessions/policy.jl")
 include("sessions/memory.jl")
 include("sessions/echo.jl")
 
@@ -86,6 +87,13 @@ using .ChannelInterface: AbstractChannel, ChannelState,
 using .Sessions: SessionStore, TurnRecord,
     get_session_lock!, load_history, append_turn!, save_history,
     list_sessions, session_dir, sanitize_session_key
+
+using .SessionPolicy: RateLimitConfig, SessionRateLimiter,
+    check_rate_limit!, rate_limit_key, reset_rate_limit!,
+    ToolProfile, BUILTIN_TOOL_PROFILES, SessionToolPolicy, ToolPolicyConfig, ToolPolicyStore,
+    tool_pattern_match, is_tool_allowed, filter_allowed_tools,
+    get_session_policy, set_session_profile!, allow_session_tool!, deny_session_tool!,
+    reset_session_policy!, effective_allowed_tools, list_tool_profiles
 
 using .Memory: MemoryStore, MemoryState, get_memory_lock!,
     memory_dir, memory_path, history_path, memory_state_path,
@@ -197,7 +205,7 @@ using .Config: KrillConfig, load_config, start_agent!,
 
 export # ─── Submodules ───
     Types, MessageHub, ChannelManager, Dedup, ChannelInterface,
-    Sessions, Memory, GlobalMemory, MemorySearch, MemoryTools,
+    Sessions, SessionPolicy, Memory, GlobalMemory, MemorySearch, MemoryTools,
     Echo, SessionConsumer, Tools, Skills,
     PromptContext, BuiltinTools, MCP, ClawHub, LLM, MemoryConsolidation,
     Cron, Subagent, AgentModule, DurableQueue,
@@ -232,10 +240,16 @@ export # ─── Submodules ───
     # ─── Dedup ───
     BoundedDedup, seen!, has_seen,
 
-    # ─── Sessions & memory ───
+    # ─── Sessions, rate limiting, tool policies & memory ───
     SessionStore, TurnRecord,
     get_session_lock!, load_history, append_turn!, save_history,
     list_sessions, session_dir, sanitize_session_key,
+    RateLimitConfig, SessionRateLimiter,
+    check_rate_limit!, rate_limit_key, reset_rate_limit!,
+    ToolProfile, BUILTIN_TOOL_PROFILES, SessionToolPolicy, ToolPolicyConfig, ToolPolicyStore,
+    tool_pattern_match, is_tool_allowed, filter_allowed_tools,
+    get_session_policy, set_session_profile!, allow_session_tool!, deny_session_tool!,
+    reset_session_policy!, effective_allowed_tools, list_tool_profiles,
     MemoryStore, MemoryState, get_memory_lock!,
     memory_dir, memory_path, history_path, memory_state_path,
     memory_topics_dir, memory_topic_path, sanitize_topic_slug, list_memory_topics,

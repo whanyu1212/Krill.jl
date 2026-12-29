@@ -32,15 +32,29 @@ enabled    = false
 bot_token  = "$DISCORD_BOT_TOKEN"
 allow_from = ["*"]
 
-# Runtime paths, context budget & live streaming
+# Runtime paths, context budget, read caps & live streaming
 [llm]
 workspace                     = "context"
 data_dir                      = "$KRILL_DATA_DIR"   # defaults to ~/.krill
 max_context_tokens            = 64000
 builtin_restrict_to_workspace = false
+max_read_bytes                = 262144              # 256 KiB cap on read_file
+max_read_output_chars         = 32000               # char cap on read_file output
 stream                        = true
 stream_edit_interval_s        = 0.7
 stream_show_tool_progress     = true
+
+# Per-session or per-user turn rate limiting
+[rate_limit]
+enable                        = false
+max_turns                     = 20
+window_s                      = 60
+scope                         = "session"           # "session" or "user"
+
+# Named tool profiles & persisted per-session /profile and /tools overrides
+[tool_policy]
+default_profile               = "full"              # "full", "coding", "research", "minimal", or custom
+persist                       = true
 
 # Memory recall, bounded injection, compaction & async dreaming
 [memory]
@@ -258,6 +272,7 @@ Bootstrap docs and skills live here. The agent can read and write inside this di
 | Path | Purpose |
 | --- | --- |
 | `sessions/<session>/history.jsonl` | Turn-by-turn session history (searchable via `sessions_search`) |
+| `sessions/<session>/policy.json` | Persisted per-session `/profile` and `/tools` overrides |
 | `memory/<session>/MEMORY.md` | Compact durable memory index (bounded on prompt injection) |
 | `memory/<session>/topics/<slug>.md` | On-demand session topic notes |
 | `memory/<session>/HISTORY.md` | Archived consolidation dumps |
