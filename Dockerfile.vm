@@ -1,0 +1,92 @@
+# Dockerfile.vm — Persistent Compute Engine VM image for Krill.jl
+#
+# Extends the minimal Krill runtime with developer tools and CLI coding agents
+# (Codex and Antigravity `agy`) so Krill can stay responsive in chat while
+# delegating coding tasks inside the same container/VM.
+#
+# Build flags:
+#   --build-arg INSTALL_CODEX=true|false   (default: true)
+#   --build-arg INSTALL_AGY=true|false     (default: true)
+
+# ── Stage 1: Julia dependency install ─────────────────────────────────────────
+FROM julia:1.12.4-bookworm AS deps
+
+WORKDIR /app
+
+COPY Project.toml Manifest.toml ./
+RUN julia --project=. -e 'using Pkg; Pkg.instantiate()'
+
+# ── Stage 2: VM runtime + CLI coding agents ───────────────────────────────────
+FROM julia:1.12.4-bookworm
+
+ARG INSTALL_CODEX=true
+ARG INSTALL_AGY=true
+
+# Core OS and coding-agent dependencies (git, GitHub CLI, ripgrep, jq, Python, build tools)
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends \
+        build-essential \
+        ca-certificates \
+        curl \
+        gh \
+        git \
+        gnupg \
+        jq \
+        openssh-client \
+        python3 \
+        python3-pip \
+        python3-venv \
+        ripgrep \
+        tmux \
+        unzip && \
+    rm -rf /var/lib/apt/lists/*
+
+# Node.js 22 — required for MCP stdio servers (npx) and Codex CLI
+RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - && \
+    apt-get install -y --no-install-recommends nodejs && \
+    rm -rf /var/lib/apt/lists/*
+
+# OpenAI Codex CLI (optional via INSTALL_CODEX)
+RUN if [ "${INSTALL_CODEX}" = "true" ]; then \
+        npm install -g @openai/codex && \
+        npm cache clean --force; \
+    fi
+
+# Google Antigravity CLI (`agy`, optional via INSTALL_AGY)
+RUN if [ "${INSTALL_AGY}" = "true" ]; then \
+        curl -fsSL https://antigravity.google/cli/install.sh | bash && \
+        if [ -x /root/.local/bin/agy ]; then \
+            ln -sf /root/.local/bin/agy /usr/local/bin/agy; \
+        fi; \
+    fi
+
+ENV PATH="/root/.local/bin:${PATH}"
+
+WORKDIR /app
+
+# Reuse compiled Julia depot from Stage 1
+COPY --from=deps /root/.julia /root/.julia
+COPY --from=deps /app /app
+
+# Copy application source, entrypoint, default workspace context, and config
+COPY src/ src/
+COPY bin/ bin/
+COPY context/ context/
+COPY krill.toml krill.toml
+
+# Precompile Krill and warm up core dependencies
+RUN julia --project=. -e ' \
+    using Krill; \
+    using HTTP; \
+    using JSON3; \
+    try; load_config(config_path="krill.toml", project_root="."); catch _; end; \
+    '
+
+# Default container paths (bind-mounted from the VM persistent disk via docker-compose.vm.yml)
+ENV KRILL_DATA_DIR=/data/krill \
+    PORT=8080
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:8080/health >/dev/null || exit 1
+
+CMD ["julia", "--project=.", "--threads=auto", "bin/krill.jl"]

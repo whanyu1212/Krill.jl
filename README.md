@@ -268,7 +268,17 @@ bash scripts/test_jet.sh                # JET static analysis
 
 ## Deployment
 
-Running locally is the simplest option. For production, the included CI/CD pipeline deploys via Docker — push to `main` triggers a GitHub Actions workflow that builds the image, pushes to Artifact Registry, and deploys to the VM via SSH. The author currently runs this on **GCP Compute Engine**, which works well enough, though a proper comparison of hosting options is still pending. See the [deployment guide](https://whanyu1212.github.io/Krill.jl/guide/deployment) for setup instructions.
+Running locally (`make run`) is the simplest option. For an always-on bot with VM-local coding agents (`codex`, `agy`), the repo ships a `Makefile`-driven **GCP Compute Engine** workflow (`Dockerfile.vm`, `docker-compose.vm.yml`, `scripts/vm/*.sh`) with a separate persistent data disk so compute can be torn down without losing memory or CLI logins:
+
+```bash
+make vm-init             # One-time GCP APIs, Artifact Registry, service account, IAP SSH
+make vm-image            # Build & push Dockerfile.vm (set BUILD_REMOTE=1 for Cloud Build)
+make vm-up               # Spin up e2-standard-2 VM (or VM_SPOT=1) + attach persistent disk
+make vm-down             # Tear down VM ($0 compute), keeping memory & CLI auth disk intact
+make vm-nuke             # Full destructive wipe (VM + persistent disk + firewall)
+```
+
+See the [deployment guide](https://whanyu1212.github.io/Krill.jl/guide/deployment) for full setup, one-time CLI authentication (`make vm-auth-codex`, `make vm-auth-agy`, `make vm-auth-gh`), and sizing details.
 
 ## Contributing
 

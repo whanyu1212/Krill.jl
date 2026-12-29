@@ -1,138 +1,155 @@
 # Deployment
 
-Krill is a long-running polling bot with background tasks (cron, subagents, in-memory session state). The recommended production setup is **GCP Compute Engine** with Docker — a standard VM avoids all the constraints of serverless platforms like Cloud Run (no scale-to-zero, no CPU throttling, persistent local filesystem).
+Krill is a long-running polling bot with background tasks (cron, subagents, in-memory session state) and optional VM-local coding-agent handoffs (`codex`, `agy`). The recommended production setup is **GCP Compute Engine** with Docker and a separate **Persistent Disk** — a dedicated VM avoids serverless constraints (no scale-to-zero, no CPU throttling, persistent local filesystem) while remaining one command to spin up and one command to tear down.
 
 ## Platform Comparison
 
 | Platform | Est. Monthly Cost | Always-on | Local Filesystem | Notes |
 |---|---|---|---|---|
-| **GCP Compute Engine e2-medium** | ~$20–25/month | ✅ | ✅ | Recommended. Sustained use discount applies at 100% uptime. |
-| **GCP Cloud Run (min-instances=1)** | ~$42–52/month | ✅ | ❌ | ~2× the cost of e2-medium. Scale-to-zero + CPU throttling make it a poor fit for polling bots. |
-| **Mac Mini (M4, base)** | ~$0/month (after ~$600 one-time) | ✅ | ✅ | Home power draw ~7W idle (~$5/year electricity). Great for personal use; no ongoing cloud costs. |
-| **Fly.io** | TBD | TBD | TBD | Persistent volumes available. Worth evaluating for simpler deploys. |
-| **Railway** | TBD | TBD | TBD | Simple git-push deploys. Free tier limited; persistent disk available on paid plans. |
-| **Hetzner VPS (CX22)** | TBD | TBD | ✅ | ~€4/month in EU. Strong value for always-on workloads if EU latency is acceptable. |
+| **GCP Compute Engine `e2-standard-2` (On-Demand)** | ~$49/month (+ ~$4/mo 40 GB disk) | ✅ | ✅ | **Recommended default** (2 vCPU, 8 GB RAM). Plenty of headroom for Julia JIT + `codex` / `agy` + repo test suites. |
+| **GCP Compute Engine `e2-standard-2` (Spot)** | ~$15/month (+ ~$4/mo 40 GB disk) | ✅* | ✅ | Opt in with `VM_SPOT=1`. ~70% cheaper; persistent disk + Docker `restart: unless-stopped` recover cleanly on restart. |
+| **GCP Compute Engine `e2-medium`** | ~$24/month | ✅ | ✅ | 2 shared vCPU, 4 GB RAM. Suitable for lightweight chat only (heavy coding/test runs can OOM). |
+| **GCP Cloud Run (`min-instances=1`)** | ~$42–52/month | ✅ | ❌ | Not recommended. Scale-to-zero + CPU throttling + stateless disk fight long-running polling bots. |
+| **Mac Mini (M4, base)** | ~$0/month (after hardware) | ✅ | ✅ | ~7W idle. Great for self-hosted personal use with zero recurring cloud bills. |
+| **Hetzner VPS (CX22)** | ~€4/month | ✅ | ✅ | Strong value in EU if EU latency is acceptable. |
 
-## Persistent Storage
+## Persistent Storage & Auth-Once Layout
 
-Session data, memory, and cron state are written to `data_dir` (configurable in `krill.toml`, defaults to `~/.krill`). For containerized deployments, mount a volume at that path so data survives container restarts and redeployments.
+Session data, memory, cron state, and tool profiles are written to `data_dir` (configured via `KRILL_DATA_DIR` in `krill.toml`, defaulting to `~/.krill`).
+
+For Compute Engine deployments managed by `Makefile` + `docker-compose.vm.yml`, **compute is disposable** while **all state and CLI credentials live on a separate GCP Persistent Disk** (`krill-data`, mounted at `/mnt/krill-data`):
+
+| Persistent Disk Path | Container Mount | What Lives Here |
+|---|---|---|
+| `/mnt/krill-data/krill` | `/data/krill` (`KRILL_DATA_DIR`) | Sessions, memory, cron jobs, persisted tool profiles, logs |
+| `/mnt/krill-data/workspaces` | `/workspaces` | Cloned git repositories that `codex` / `agy` work on |
+| `/mnt/krill-data/auth/codex` | `/root/.codex` | OpenAI Codex CLI login & thread state |
+| `/mnt/krill-data/auth/gemini` | `/root/.gemini` | Antigravity (`agy`) CLI headless OAuth credentials & config |
+| `/mnt/krill-data/auth/gh` | `/root/.config/gh` | GitHub CLI (`gh`) authentication |
+| `/mnt/krill-data/secrets/.env` | `env_file` (`0600`) | API tokens (`TELEGRAM_BOT_TOKEN`, `OPENAI_API_KEY`, etc.) |
+
+Because the persistent disk has `auto-delete=no`, tearing down the VM with `make vm-down` stops compute billing immediately while keeping every session, memory file, repo, and CLI login intact for the next `make vm-up`.
 
 ## Local
 
-Running locally is the simplest and most tested option:
+Running locally is the simplest option for development:
 
 ```bash
+make run
+# or directly:
 julia --project=. --threads=auto bin/krill.jl
 ```
 
-All features work out of the box. If you want to use `claude_code` or `codex`, authenticate both CLIs beforehand:
+## GCP Compute Engine (Recommended — `Makefile` Lifecycle)
+
+The repository ships a complete, idempotent `gcloud`-backed workflow (`Makefile`, `Dockerfile.vm`, `docker-compose.vm.yml`, and `scripts/vm/*.sh`).
+
+### Recommended VM Spec (Defaults)
+
+| Setting | Default (`Makefile` / `.env.vm`) | Notes |
+|---|---|---|
+| `VM_MACHINE_TYPE` | `e2-standard-2` (2 vCPU, 8 GB RAM) | Override with `e2-standard-4` (16 GB) for parallel coding jobs or `e2-medium` (4 GB) for chat-only |
+| `VM_SPOT` | `0` (On-Demand) | Pass `VM_SPOT=1` to use Spot pricing (~70% lower compute cost) |
+| `VM_REGION` / `VM_ZONE` | `asia-southeast1` / `asia-southeast1-c` | Change in `.env.vm` to your nearest GCP region |
+| `VM_BOOT_DISK_GB` | `30` (`pd-balanced`, auto-deleted) | Ubuntu 24.04 LTS + Docker image layers |
+| `VM_DATA_DISK_GB` | `40` (`pd-balanced`, **preserved** on `vm-down`) | Separate persistent disk mounted at `/mnt/krill-data` |
+| Networking | No public inbound ports (`USE_IAP=1`) | Telegram/Discord use outbound connections; SSH tunnels through Identity-Aware Proxy (IAP) |
+| Service Account | `krill-vm-sa` | Least privilege: `roles/artifactregistry.reader` (+ `roles/secretmanager.secretAccessor` if using Secret Manager) |
+
+### 1. Prerequisites & Optional Configuration
+
+Make sure `gcloud` is authenticated and pointing at your GCP project:
 
 ```bash
-claude auth login    # Claude Code — opens browser for OAuth
-codex auth           # Codex — opens browser for OAuth
+gcloud auth login
+gcloud config set project YOUR_GCP_PROJECT_ID
 ```
 
-## GCP Compute Engine (Recommended)
-
-### One-time VM Setup
-
-**1.** Create a VM (e2-medium recommended — Julia's JIT needs headroom):
+Copy `.env.vm.example` to `.env.vm` (gitignored) if you want to customize region, machine size, or Spot defaults:
 
 ```bash
-gcloud compute instances create krill \
-  --zone=asia-southeast1-c \
-  --machine-type=e2-medium \
-  --image-family=debian-12 \
-  --image-project=debian-cloud
+cp .env.vm.example .env.vm
 ```
 
-**2.** SSH in:
+Ensure you have a local `.env` with your bot and provider secrets (`TELEGRAM_BOT_TOKEN`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `GH_PAT`, etc.). By default, `make vm-up` and `make vm-deploy` upload `.env` securely over IAP SSH (`chmod 0600`) onto the persistent disk (`/mnt/krill-data/secrets/.env`). If you prefer GCP Secret Manager, set `SECRET_MANAGER_SECRET=your-secret-name` in `.env.vm`.
+
+### 2. One-Time GCP Initialization
+
+Enables required APIs, creates the Artifact Registry repository, provisions `krill-vm-sa`, and adds the IAP-only SSH firewall rule:
 
 ```bash
-gcloud compute ssh krill --zone asia-southeast1-c
+make vm-init
 ```
 
-**3.** Install Docker:
+### 3. Build & Push the VM Image
+
+Builds `Dockerfile.vm` (`linux/amd64`) containing Julia 1.12.4, precompiled Krill, Node 22, `git`, `gh`, `ripgrep`, `jq`, Python 3, OpenAI `codex`, and Antigravity `agy`:
 
 ```bash
-curl -fsSL https://get.docker.com | sh
-sudo usermod -aG docker $USER
-newgrp docker
+make vm-image
+
+# On Apple Silicon (or without local Docker), build remotely via Cloud Build:
+make vm-image BUILD_REMOTE=1
 ```
 
-**4.** Install and configure gcloud (needed for Artifact Registry auth):
+You can opt out of either CLI agent at build time with `INSTALL_CODEX=false` or `INSTALL_AGY=false`.
+
+### 4. Spin Up the VM & Start Krill
 
 ```bash
-curl https://sdk.cloud.google.com | bash
-exec -l $SHELL
-gcloud init
+# On-demand e2-standard-2 (default):
+make vm-up
+
+# Or Spot VM / larger instance:
+make vm-up VM_SPOT=1
+make vm-up VM_MACHINE_TYPE=e2-standard-4
 ```
 
-Select the Compute Engine service account when prompted, and set your project ID (`your-gcp-project-id`).
+`make vm-up` creates (or reuses) the persistent data disk, boots Ubuntu 24.04 LTS with an idempotent startup script (Docker Engine + disk mount + Artifact Registry auth), uploads `docker-compose.vm.yml` and `.env`, pulls the image, and starts the container with a built-in Docker health check on internal port `8080`.
 
-That's it — you never need to clone the repo or manage the process manually. All deployments are handled by CI.
+### 5. Authenticate CLI Coding Agents (Once)
 
-### GitHub Actions CD
-
-Push to `main` triggers the deploy workflow (`.github/workflows/deploy.yml`):
-
-1. Builds the Docker image
-2. Pushes to Artifact Registry (`asia-southeast1-docker.pkg.dev/your-gcp-project-id/krill`)
-3. SSHs into the VM, pulls the new image, replaces the running container
-
-You can also trigger a manual deploy from any branch via **Actions → Deploy to Compute Engine → Run workflow**.
-
-### Required GitHub Secrets
-
-| Secret | Value |
-|---|---|
-| `GCP_SA_KEY` | Service account key JSON |
-| `GCP_SSH_KEY` | Contents of `~/.ssh/google_compute_engine` (private key) |
-| `TELEGRAM_BOT_TOKEN` | Telegram bot token |
-| `DISCORD_BOT_TOKEN` | Discord bot token |
-| `OPENAI_API_KEY` | OpenAI API key |
-| `GEMINI_API_KEY` | Gemini API key |
-| `GH_PAT` | GitHub personal access token |
-
-### Useful Commands on the VM
+Authenticate `codex`, `agy`, and `gh` inside the running container. Their credentials are written to `/mnt/krill-data/auth/` on the persistent disk, so they survive container updates and `make vm-down` / `make vm-up` cycles:
 
 ```bash
-# Check if the container is running
-docker ps
-
-# Follow live logs
-docker logs krill -f
-
-# Restart the container
-docker restart krill
-
-# Stop the container
-docker stop krill
-
-# Pull and run a specific image manually
-docker pull asia-southeast1-docker.pkg.dev/your-gcp-project-id/krill/krill:latest
+make vm-auth-codex   # OpenAI Codex CLI login
+make vm-auth-agy     # Google Antigravity CLI login (prints OAuth URL over SSH)
+make vm-auth-gh      # GitHub CLI login
 ```
 
-### SSH Access
+### 6. Day-to-Day Operations
 
 ```bash
-# From local machine
-gcloud compute ssh krill --zone asia-southeast1-c
-
-# Or directly with the generated key
-ssh -i ~/.ssh/google_compute_engine YOUR_USER@YOUR_VM_IP
+make vm-status       # VM state, persistent disk info, and container health
+make vm-logs         # Tail live Krill logs over IAP SSH
+make vm-deploy       # Rebuild image, push, sync .env, and roll-restart Krill
+make vm-env          # Re-upload .env and restart without rebuilding the image
+make vm-ssh          # Shell into the Compute Engine VM host
+make vm-exec         # Bash shell inside the running Krill container
+make vm-stop         # Pause VM without deleting it
+make vm-start        # Resume a stopped VM (Krill auto-starts on boot)
 ```
 
-For VS Code Remote-SSH, add to `~/.ssh/config`:
+### 7. Teardown (`vm-down` vs. `vm-nuke`)
 
-```
-Host krill-vm
-  HostName YOUR_VM_IP
-  User YOUR_USER
-  IdentityFile ~/.ssh/google_compute_engine
-```
+- **Pause billing, keep all memory & CLI auth (`make vm-down`)**:
 
-Then **Cmd+Shift+P** → `Remote-SSH: Connect to Host` → `krill-vm`.
+  ```bash
+  make vm-down
+  ```
+
+  Deletes the Compute Engine VM (compute cost drops to $0 immediately) while **preserving** the `krill-data` persistent disk (sessions, memory, cron jobs, workspaces, and `codex`/`agy`/`gh` logins). Running `make vm-up` later reattaches the same disk and resumes right where you left off.
+
+- **Full destructive wipe (`make vm-nuke`)**:
+
+  ```bash
+  make vm-nuke            # Deletes VM + persistent data disk + IAP firewall rule (prompts for 'yes')
+  make vm-nuke NUKE_ALL=1 # Also deletes krill-vm-sa and the Artifact Registry repository
+  ```
+
+## GitHub Actions CD
+
+Manual deployment from GitHub Actions is also configured in `.github/workflows/deploy.yml` (**Actions → Deploy to Compute Engine → Run workflow**).
 
 ## Cloud Run (Not Recommended)
 
@@ -141,7 +158,7 @@ Cloud Run is designed for stateless HTTP request handlers — not long-running p
 - **Scale-to-zero** kills the polling loop and background tasks
 - **CPU throttling** between requests stalls the poll loop
 - **No local filesystem** — sessions and memory need external storage (GCS FUSE)
-- **Julia cold starts** take 60-100s, hitting Cloud Run's default startup timeouts
-- **No interactive auth** for `claude_code` / `codex` — browser-based OAuth not possible in containers
+- **Julia cold starts** take 60–100s, hitting Cloud Run's default startup timeouts
+- **No interactive auth** for CLI coding agents (`codex`, `agy`)
 
-If you still want to use Cloud Run, the old `cloudrun.yaml` config with all the required workarounds is preserved in the repo.
+If you still want to use Cloud Run, the legacy `cloudrun.yaml`, `Dockerfile`, and `scripts/deploy.sh` remain preserved in the repository.
