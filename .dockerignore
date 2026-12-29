@@ -1,13 +1,17 @@
 # Secrets
 .env
+.env.vm
 
-# Dev/test artifacts
+# Dev/test and VM orchestration artifacts
 test/
 docs/
 notes/
 refs/
 examples/
 build/
+Makefile
+docker-compose*.yml
+scripts/vm/
 *.jl.cov
 *.jl.mem
 

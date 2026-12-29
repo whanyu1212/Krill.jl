@@ -1,0 +1,34 @@
+# docker-compose.vm.yml — Deployed to /opt/krill/docker-compose.yml on the Compute Engine VM.
+#
+# All durable state and CLI logins live on the separate GCP Persistent Disk
+# mounted at /mnt/krill-data, so `make vm-down` + `make vm-up` preserves:
+#   - Sessions, memory, cron jobs, tool profiles, job logs (/data/krill)
+#   - Cloned git repositories for coding handoffs          (/workspaces)
+#   - Codex, Antigravity (agy), and GitHub CLI credentials (/root/.codex, /root/.gemini, /root/.config/gh)
+#   - Local runtime secrets                                (/mnt/krill-data/secrets/.env)
+
+services:
+  krill:
+    image: ${KRILL_IMAGE:?KRILL_IMAGE must be set in /opt/krill/.compose.env}
+    container_name: krill
+    restart: unless-stopped
+    init: true
+    env_file:
+      - /mnt/krill-data/secrets/.env
+    environment:
+      KRILL_DATA_DIR: /data/krill
+      PORT: "8080"
+    volumes:
+      - /mnt/krill-data/krill:/data/krill
+      - /mnt/krill-data/workspaces:/workspaces
+      - /mnt/krill-data/auth/codex:/root/.codex
+      - /mnt/krill-data/auth/gemini:/root/.gemini
+      - /mnt/krill-data/auth/gh:/root/.config/gh
+      # Optional: uncomment to override krill.toml or context/ from the persistent disk
+      # - /mnt/krill-data/config/krill.toml:/app/krill.toml:ro
+      # - /mnt/krill-data/context:/app/context
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
