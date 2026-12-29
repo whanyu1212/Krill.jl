@@ -172,6 +172,74 @@ function _invoke_instructions_builder(
     return builder(msg, base_instructions, memory_text)
 end
 
+function _extract_tool_item_name(item)
+    if item isa ToolDef
+        return item.name
+    elseif item isa AbstractDict
+        if haskey(item, "name")
+            n = item["name"]
+            n isa AbstractString && return String(n)
+        elseif haskey(item, :name)
+            n = item[:name]
+            n isa AbstractString && return String(n)
+        end
+        raw_type = get(item, "type", get(item, :type, nothing))
+        if raw_type isa AbstractString
+            t = String(raw_type)
+            if t == "web_search" || startswith(t, "web_search")
+                return "web_search"
+            elseif t == "code_interpreter"
+                return "code_interpreter"
+            end
+        end
+        if haskey(item, "googleSearch") || haskey(item, :googleSearch) ||
+           haskey(item, "urlContext") || haskey(item, :urlContext)
+            return "web_search"
+        elseif haskey(item, "codeExecution") || haskey(item, :codeExecution)
+            return "code_interpreter"
+        end
+    end
+    return nothing
+end
+
+function _collect_available_tool_names(resolved_tools, resolved_registry::Union{Nothing,ToolRegistry})
+    names = String[]
+    seen = Set{String}()
+    if resolved_registry !== nothing
+        for n in tool_names(resolved_registry)
+            if !(n in seen)
+                push!(seen, n)
+                push!(names, n)
+            end
+        end
+    end
+    if resolved_tools isa AbstractVector
+        for item in resolved_tools
+            n = _extract_tool_item_name(item)
+            if n !== nothing && !(n in seen)
+                push!(seen, n)
+                push!(names, n)
+            end
+        end
+    end
+    return names
+end
+
+function _filter_tools_for_allowed(resolved_tools, allowed::Union{Nothing,Set{String}})
+    (resolved_tools === nothing || allowed === nothing) && return resolved_tools
+    if resolved_tools isa AbstractVector
+        filtered = Any[]
+        for item in resolved_tools
+            name = _extract_tool_item_name(item)
+            if name === nothing || (name in allowed)
+                push!(filtered, item)
+            end
+        end
+        return isempty(filtered) ? nothing : filtered
+    end
+    return resolved_tools
+end
+
 """
     make_llm_processor(provider; kwargs...) -> Function
 
@@ -184,6 +252,9 @@ When `instructions_builder` is provided, it receives
 instructions (for runtime metadata/bootstrap docs/memory policy).
 When `enable_history_summarization` is true, turns dropped due to context window
 limits are compacted incrementally and checkpointed in session `state.json`.
+When `tool_filter` is provided, it is invoked per turn as
+`tool_filter(msg, available_tool_names) -> Union{Nothing,Set{String}}` to dynamically
+filter both the tool schemas sent to the LLM and the permitted dispatch set.
 """
 function make_llm_processor(
     provider::AbstractLLMProvider;
@@ -216,6 +287,7 @@ function make_llm_processor(
     stream_message_id::Union{Nothing,Function} = nothing,
     stop_check::Union{Nothing,Function} = nothing,
     allowed_tools::Union{Nothing,AbstractVector{<:AbstractString}} = nothing,
+    tool_filter::Union{Nothing,Function} = nothing,
     enable_history_summarization::Bool = false,
     history_summarization_max_chars::Int = 2_000,
     hooks = nothing,   # expected: AgentHooks or nothing
@@ -223,6 +295,7 @@ function make_llm_processor(
 )
     resolved_tools, resolved_registry = _resolve_tools_and_registry(tools, tool_registry)
     resolved_allowed = allowed_tools === nothing ? nothing : Set{String}(String.(allowed_tools))
+    available_tool_names = _collect_available_tool_names(resolved_tools, resolved_registry)
 
     return function (msg::InboundMessage, history::Vector{TurnRecord})
         memory_text = if memory_store === nothing
@@ -324,6 +397,24 @@ function make_llm_processor(
             delta -> on_delta(msg, delta)
         end
 
+        turn_allowed = resolved_allowed
+        if tool_filter !== nothing
+            dynamic_allowed = try
+                tool_filter(msg, available_tool_names)
+            catch e
+                @warn "tool_filter failed; falling back to base allowed_tools" session_key=msg.session_key exception=(
+                    e,
+                    catch_backtrace(),
+                )
+                nothing
+            end
+            if dynamic_allowed !== nothing
+                dyn_set = dynamic_allowed isa Set{String} ? dynamic_allowed : Set{String}(String.(dynamic_allowed))
+                turn_allowed = turn_allowed === nothing ? dyn_set : intersect(turn_allowed, dyn_set)
+            end
+        end
+        turn_tools = _filter_tools_for_allowed(resolved_tools, turn_allowed)
+
         routing_ctx = (
             channel = msg.channel,
             session_key = msg.session_key,
@@ -336,7 +427,7 @@ function make_llm_processor(
                 ctx.messages;
                 instructions = ctx.instructions,
                 reasoning = reasoning,
-                tools = resolved_tools,
+                tools = turn_tools,
                 tool_choice = tool_choice,
                 include = include,
                 max_output_tokens = max_output_tokens,
@@ -359,7 +450,7 @@ function make_llm_processor(
                 enable_tool_clearing = enable_tool_clearing,
                 tool_clearing_keep_recent = tool_clearing_keep_recent,
                 tool_clearing_threshold_chars = tool_clearing_threshold_chars,
-                allowed_tools = resolved_allowed,
+                allowed_tools = turn_allowed,
                 session_key = msg.session_key,
                 hooks = hooks,
                 retry_config = retry,

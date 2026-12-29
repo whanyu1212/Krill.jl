@@ -3,6 +3,18 @@ module SessionConsumer
 using ..Types: InboundMessage, OutboundMessage, message_text
 using ..MessageHub: MessageHubState, try_take_inbound!, publish_outbound!
 using ..Sessions: SessionStore, TurnRecord, get_session_lock!, load_history, append_turn!, clear_session!
+using ..SessionPolicy:
+    SessionRateLimiter,
+    check_rate_limit!,
+    rate_limit_key,
+    ToolPolicyStore,
+    get_session_policy,
+    set_session_profile!,
+    allow_session_tool!,
+    deny_session_tool!,
+    reset_session_policy!,
+    effective_allowed_tools,
+    list_tool_profiles
 using ..GlobalMemory: GlobalMemoryStore, consolidate_global_memory!
 
 using Dates
@@ -76,6 +88,8 @@ const _SLASH_NEW = "new"
 const _SLASH_HELP = "help"
 const _SLASH_STOP = "stop"
 const _SLASH_REMEMBER = "remember"
+const _SLASH_PROFILE = "profile"
+const _SLASH_TOOLS = "tools"
 
 function _format_help_text(store::SessionStore, session_key::AbstractString)
     history = load_history(store, session_key)
@@ -100,6 +114,8 @@ function _format_help_text(store::SessionStore, session_key::AbstractString)
 /new — clear session and start fresh
 /stop — interrupt the running task
 /remember <fact> — save a fact to your global memory
+/profile [name] — view or switch this session's tool profile
+/tools [allow|deny <name> | reset] — inspect or override session tool permissions
 
 *Session*: $(n_turns) turns, age $(session_age)"""
 end
@@ -121,20 +137,23 @@ end
 function _is_command_message(text::AbstractString)
     cmd = _slash_command(text)
     cmd === nothing && return nothing
-    if cmd in (_SLASH_HELP, _SLASH_NEW, _SLASH_STOP, _SLASH_REMEMBER)
+    if cmd in (_SLASH_HELP, _SLASH_NEW, _SLASH_STOP, _SLASH_REMEMBER, _SLASH_PROFILE, _SLASH_TOOLS)
         return cmd
     end
     return nothing
 end
 
-function _remember_fact(text::AbstractString)
-    m = match(r"^/remember\s+(.*)"is, strip(String(text)))
-    m === nothing && return nothing
+function _slash_command_args(text::AbstractString)
+    raw = _strip_message_prefixes(text)
+    m = match(r"^/[A-Za-z]+\s+(.*)"s, raw)
+    m === nothing && return ""
     cap = m.captures[1]
-    cap === nothing && return nothing
-    fact = strip(String(cap))
-    isempty(fact) && return nothing
-    return fact
+    return cap === nothing ? "" : strip(String(cap))
+end
+
+function _remember_fact(text::AbstractString)
+    fact = _slash_command_args(text)
+    return isempty(fact) ? nothing : fact
 end
 
 function _publish_command_reply!(hub::MessageHubState, msg::InboundMessage, reply::AbstractString)
@@ -162,6 +181,88 @@ function _interrupt_active_session_task!(session_tasks::Dict{String,Task}, sessi
     return true
 end
 
+function _format_profiles_reply(
+    policy_store::ToolPolicyStore,
+    session_key::AbstractString,
+)
+    active = get_session_policy(policy_store, session_key)
+    lines = String["*Active profile*: `$(active.profile)`"]
+    if !isempty(active.allow)
+        push!(lines, "*Session allow*: $(join(active.allow, ", "))")
+    end
+    if !isempty(active.deny)
+        push!(lines, "*Session deny*: $(join(active.deny, ", "))")
+    end
+    push!(lines, "")
+    push!(lines, "*Available profiles*:")
+    for prof in list_tool_profiles(policy_store)
+        marker = prof.name == active.profile ? " (active)" : ""
+        desc = isempty(prof.description) ? "" : " — $(prof.description)"
+        push!(lines, "• `$(prof.name)`$(marker)$(desc)")
+    end
+    push!(lines, "")
+    push!(lines, "Switch with `/profile <name>` or reset with `/tools reset`.")
+    return join(lines, "\n")
+end
+
+function _format_tools_reply(
+    policy_store::ToolPolicyStore,
+    session_key::AbstractString,
+    available_tools::Vector{String},
+    base_allowed::Union{Nothing,Set{String}},
+)
+    active = get_session_policy(policy_store, session_key)
+    sorted_all = sort(unique(available_tools))
+    allowed_set = effective_allowed_tools(policy_store, session_key, sorted_all; base_allowed = base_allowed)
+    enabled = String[n for n in sorted_all if n in allowed_set]
+    disabled = String[n for n in sorted_all if !(n in allowed_set)]
+
+    lines = String["*Session tool policy* (profile: `$(active.profile)`)"]
+    if !isempty(active.allow)
+        push!(lines, "• *Allow overrides*: $(join(active.allow, ", "))")
+    end
+    if !isempty(active.deny)
+        push!(lines, "• *Deny overrides*: $(join(active.deny, ", "))")
+    end
+    push!(lines, "• *Enabled ($(length(enabled)))*: $(isempty(enabled) ? "(none)" : join(enabled, ", "))")
+    if !isempty(disabled)
+        push!(lines, "• *Disabled ($(length(disabled)))*: $(join(disabled, ", "))")
+    end
+    push!(lines, "")
+    push!(lines, "Usage: `/tools allow <name>`, `/tools deny <name>`, or `/tools reset`")
+    return join(lines, "\n")
+end
+
+function _is_rate_limit_exempt(msg::InboundMessage)
+    src = get(msg.metadata, "source", "user")
+    src_str = src isa AbstractString ? lowercase(strip(String(src))) : ""
+    return src_str in ("cron", "subagent", "system")
+end
+
+function _check_inbound_rate_limit!(
+    hub::MessageHubState,
+    msg::InboundMessage,
+    rate_limiter::Union{Nothing,SessionRateLimiter},
+)
+    rate_limiter === nothing && return true
+    rate_limiter.config.enable || return true
+    _is_rate_limit_exempt(msg) && return true
+    key = rate_limit_key(rate_limiter, msg.session_key, msg.user_id)
+    res = check_rate_limit!(rate_limiter, key)
+    if res.allowed
+        return true
+    end
+    wait_s = max(1, ceil(Int, res.retry_after_s))
+    window_s = round(Int, rate_limiter.config.window_s)
+    @warn "rate limit exceeded" key=key scope=rate_limiter.config.scope retry_after_s=wait_s
+    _publish_command_reply!(
+        hub,
+        msg,
+        "Rate limit reached ($(rate_limiter.config.max_turns) messages per $(window_s)s). Please try again in $(wait_s)s.",
+    )
+    return false
+end
+
 function _handle_slash_command!(
     hub::MessageHubState,
     store::SessionStore,
@@ -171,6 +272,9 @@ function _handle_slash_command!(
     cancel_scope::Union{Nothing,SessionCancelScope} = nothing,
     global_memory_store::Union{Nothing,GlobalMemoryStore} = nothing,
     global_memory_provider = nothing,
+    tool_policy_store::Union{Nothing,ToolPolicyStore} = nothing,
+    available_tools::Vector{String} = String[],
+    base_allowed_tools::Union{Nothing,Set{String}} = nothing,
 )
     if command == _SLASH_HELP
         help_text = _format_help_text(store, msg.session_key)
@@ -230,6 +334,77 @@ function _handle_slash_command!(
         end
         return
     end
+
+    if command == _SLASH_PROFILE
+        if tool_policy_store === nothing
+            _publish_command_reply!(hub, msg, "Tool profiles are not enabled.")
+            return
+        end
+        arg = _slash_command_args(message_text(msg))
+        if isempty(arg)
+            _publish_command_reply!(hub, msg, _format_profiles_reply(tool_policy_store, msg.session_key))
+            return
+        end
+        target = lowercase(strip(first(split(arg))))
+        try
+            set_session_profile!(tool_policy_store, msg.session_key, target)
+            allowed = effective_allowed_tools(
+                tool_policy_store,
+                msg.session_key,
+                available_tools;
+                base_allowed = base_allowed_tools,
+            )
+            _publish_command_reply!(
+                hub,
+                msg,
+                "Switched session tool profile to `$(target)` ($(length(allowed)) of $(length(available_tools)) tools enabled).",
+            )
+        catch e
+            _publish_command_reply!(hub, msg, sprint(showerror, e))
+        end
+        return
+    end
+
+    if command == _SLASH_TOOLS
+        if tool_policy_store === nothing
+            _publish_command_reply!(hub, msg, "Per-session tool controls are not enabled.")
+            return
+        end
+        arg = _slash_command_args(message_text(msg))
+        if isempty(arg)
+            _publish_command_reply!(
+                hub,
+                msg,
+                _format_tools_reply(tool_policy_store, msg.session_key, available_tools, base_allowed_tools),
+            )
+            return
+        end
+        parts = split(arg)
+        subcmd = lowercase(String(parts[1]))
+        if subcmd == "reset"
+            pol = reset_session_policy!(tool_policy_store, msg.session_key)
+            _publish_command_reply!(
+                hub,
+                msg,
+                "Reset session tool policy to default profile `$(pol.profile)` with no overrides.",
+            )
+        elseif subcmd == "allow" && length(parts) >= 2
+            pat = String(parts[2])
+            allow_session_tool!(tool_policy_store, msg.session_key, pat)
+            _publish_command_reply!(hub, msg, "Allowed tool pattern `$(pat)` for this session.")
+        elseif subcmd == "deny" && length(parts) >= 2
+            pat = String(parts[2])
+            deny_session_tool!(tool_policy_store, msg.session_key, pat)
+            _publish_command_reply!(hub, msg, "Denied tool pattern `$(pat)` for this session.")
+        else
+            _publish_command_reply!(
+                hub,
+                msg,
+                "Usage: `/tools`, `/tools allow <name|pattern>`, `/tools deny <name|pattern>`, or `/tools reset`",
+            )
+        end
+        return
+    end
 end
 
 """
@@ -241,7 +416,7 @@ Placeholder for the Phase C LLM integration.
 echo_processor(msg::InboundMessage, history::Vector{TurnRecord}) = message_text(msg)
 
 """
-    run_session_loop!(hub, running; store, processor, before_process, after_process)
+    run_session_loop!(hub, running; store, processor, before_process, after_process, rate_limiter, tool_policy_store, ...)
 
 Session-aware consumer loop. For each inbound message, spawns a task that
 processes it under the session lock. Different sessions run in parallel;
@@ -261,6 +436,10 @@ function run_session_loop!(
     cancel_scope::Union{Nothing,SessionCancelScope} = nothing,
     global_memory_store::Union{Nothing,GlobalMemoryStore} = nothing,
     global_memory_provider = nothing,
+    rate_limiter::Union{Nothing,SessionRateLimiter} = nothing,
+    tool_policy_store::Union{Nothing,ToolPolicyStore} = nothing,
+    available_tools::Vector{String} = String[],
+    base_allowed_tools::Union{Nothing,Set{String}} = nothing,
 )
     return _run_session_loop_impl!(
         hub,
@@ -272,6 +451,10 @@ function run_session_loop!(
         cancel_scope,
         global_memory_store,
         global_memory_provider,
+        rate_limiter,
+        tool_policy_store,
+        available_tools,
+        base_allowed_tools,
     )
 end
 
@@ -285,6 +468,10 @@ function _run_session_loop_impl!(
     cancel_scope::Union{Nothing,SessionCancelScope},
     global_memory_store::Union{Nothing,GlobalMemoryStore},
     @nospecialize(global_memory_provider),
+    rate_limiter::Union{Nothing,SessionRateLimiter},
+    tool_policy_store::Union{Nothing,ToolPolicyStore},
+    available_tools::Vector{String},
+    base_allowed_tools::Union{Nothing,Set{String}},
 )
     # Track the last spawned task per session to enforce FIFO ordering
     session_tasks = Dict{String,Task}()
@@ -300,15 +487,36 @@ function _run_session_loop_impl!(
         command = _is_command_message(message_text(msg))
         if command !== nothing
             lock(session_tasks_lock) do
-                _handle_slash_command!(hub, store, msg, command, session_tasks;
+                _handle_slash_command!(
+                    hub,
+                    store,
+                    msg,
+                    command,
+                    session_tasks;
                     cancel_scope = resolved_cancel_scope,
                     global_memory_store = global_memory_store,
-                    global_memory_provider = global_memory_provider)
+                    global_memory_provider = global_memory_provider,
+                    tool_policy_store = tool_policy_store,
+                    available_tools = available_tools,
+                    base_allowed_tools = base_allowed_tools,
+                )
             end
             continue
         end
-        _spawn_ordered!(session_tasks, session_tasks_lock, hub, store, processor, msg,
-            before_process, after_process, resolved_cancel_scope)
+        if !_check_inbound_rate_limit!(hub, msg, rate_limiter)
+            continue
+        end
+        _spawn_ordered!(
+            session_tasks,
+            session_tasks_lock,
+            hub,
+            store,
+            processor,
+            msg,
+            before_process,
+            after_process,
+            resolved_cancel_scope,
+        )
     end
 
     # Wait for all in-flight tasks
@@ -329,7 +537,13 @@ function _run_session_loop_impl!(
                 cancel_scope = resolved_cancel_scope,
                 global_memory_store = global_memory_store,
                 global_memory_provider = global_memory_provider,
+                tool_policy_store = tool_policy_store,
+                available_tools = available_tools,
+                base_allowed_tools = base_allowed_tools,
             )
+            continue
+        end
+        if !_check_inbound_rate_limit!(hub, msg, rate_limiter)
             continue
         end
         _process_message!(hub, store, processor, msg, before_process, after_process)

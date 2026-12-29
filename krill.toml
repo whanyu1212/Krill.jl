@@ -52,9 +52,25 @@ workspace                     = "context"
 data_dir                      = "$KRILL_DATA_DIR"
 max_context_tokens            = 64000
 builtin_restrict_to_workspace = false
+max_read_bytes                = 262144      # 256 KiB cap on single read_file call
+max_read_output_chars         = 32000       # char cap on read_file output
 stream                        = true
 stream_edit_interval_s        = 0.7
 stream_show_tool_progress     = true
+
+[rate_limit]
+enable                        = false       # enable per-session or per-user turn throttling
+max_turns                     = 20          # max user turns per sliding window
+window_s                      = 60          # window length in seconds
+scope                         = "session"   # "session" or "user"
+
+[tool_policy]
+default_profile               = "full"      # built-ins: "full", "coding", "research", "minimal"
+persist                       = true        # persist /profile and /tools overrides per session
+# [tool_policy.profiles.ops]
+# description = "Read-only diagnostics and memory"
+# allow       = ["read_file", "list_dir", "memory_*", "sessions_*"]
+# deny        = ["exec"]
 
 [memory]
 enable_memory_tools           = true        # memory_search/get/write + sessions_search/read (pure-Julia BM25)

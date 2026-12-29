@@ -26,6 +26,8 @@ function set_cron_context!(channel::Symbol, session_key::AbstractString, chat_id
 end
 
 const _DEFAULT_READ_LIMIT = 2_000
+const _DEFAULT_MAX_READ_BYTES = 256 * 1024
+const _DEFAULT_MAX_READ_OUTPUT_CHARS = 32_000
 const _DEFAULT_LIST_LIMIT = 200
 const _DEFAULT_WEB_FETCH_LIMIT = 8_000
 const _MAX_EXEC_OUTPUT_CHARS = 10_000

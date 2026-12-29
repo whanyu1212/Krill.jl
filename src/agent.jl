@@ -5,11 +5,13 @@ using ..Tools: ToolRegistry
 using ..Memory: MemoryStore
 using ..MCP: MCPServer, connect
 using ..PromptContext: DEFAULT_BOOTSTRAP_DOCS
+using ..SessionPolicy: RateLimitConfig, ToolPolicyConfig
 
 export RetryConfig, AgentHooks, Agent,
     MemoryConfig, BuiltinToolsConfig, SkillsConfig,
     ClaudeCodeConfig, CodexConfig, PromptContextConfig, SubagentConfig,
-    ClawHubConfig, StreamingConfig, MultimodalConfig
+    ClawHubConfig, StreamingConfig, MultimodalConfig,
+    RateLimitConfig, ToolPolicyConfig
 
 # ---------------------------------------------------------------------------
 # RetryConfig
@@ -201,7 +203,7 @@ function MemoryConfig(;
 end
 
 """
-    BuiltinToolsConfig(; enable, restrict_to_workspace, enable_exec, ...)
+    BuiltinToolsConfig(; enable, restrict_to_workspace, enable_exec, max_read_bytes, max_read_output_chars, ...)
 
 Configuration for local built-in tools (file ops, web search, shell exec).
 """
@@ -212,6 +214,8 @@ struct BuiltinToolsConfig
     exec_timeout_s::Float64
     exec_path_append::String
     web_search_max_results::Int
+    max_read_bytes::Int
+    max_read_output_chars::Int
 end
 
 function BuiltinToolsConfig(;
@@ -221,9 +225,21 @@ function BuiltinToolsConfig(;
     exec_timeout_s::Real = 60.0,
     exec_path_append::AbstractString = "",
     web_search_max_results::Int = 5,
+    max_read_bytes::Int = 256 * 1024,
+    max_read_output_chars::Int = 32_000,
 )
-    BuiltinToolsConfig(enable, restrict_to_workspace, enable_exec,
-        Float64(exec_timeout_s), String(exec_path_append), web_search_max_results)
+    max_read_bytes > 0 || throw(ArgumentError("max_read_bytes must be > 0"))
+    max_read_output_chars > 0 || throw(ArgumentError("max_read_output_chars must be > 0"))
+    BuiltinToolsConfig(
+        enable,
+        restrict_to_workspace,
+        enable_exec,
+        Float64(exec_timeout_s),
+        String(exec_path_append),
+        web_search_max_results,
+        max_read_bytes,
+        max_read_output_chars,
+    )
 end
 
 """
@@ -524,6 +540,9 @@ struct Agent
     streaming::StreamingConfig
     # Multimodal (media download & voice transcription)
     multimodal::MultimodalConfig
+    # Session rate limiting & tool profiles/permissions
+    rate_limit::RateLimitConfig
+    tool_policy::ToolPolicyConfig
     # History summarization
     enable_history_summarization::Bool
     history_summarization_max_chars::Int
@@ -582,6 +601,8 @@ function Agent(
     builtin_exec_timeout_s::Real = 60.0,
     builtin_exec_path_append::AbstractString = "",
     builtin_web_search_max_results::Int = 5,
+    builtin_max_read_bytes::Int = 256 * 1024,
+    builtin_max_read_output_chars::Int = 32_000,
     # Skills — flat kwargs or struct
     skills::Union{SkillsConfig,Nothing} = nothing,
     enable_builtin_skills::Bool = true,
@@ -625,6 +646,9 @@ function Agent(
     streaming::Union{StreamingConfig,Nothing} = nothing,
     # Multimodal — grouped config
     multimodal::Union{MultimodalConfig,Nothing} = nothing,
+    # Rate limiting & tool policies — grouped configs
+    rate_limit::Union{RateLimitConfig,Nothing} = nothing,
+    tool_policy::Union{ToolPolicyConfig,Nothing} = nothing,
     # History summarization
     enable_history_summarization::Bool = false,
     history_summarization_max_chars::Int = 2_000,
@@ -662,6 +686,8 @@ function Agent(
             exec_timeout_s = builtin_exec_timeout_s,
             exec_path_append = builtin_exec_path_append,
             web_search_max_results = builtin_web_search_max_results,
+            max_read_bytes = builtin_max_read_bytes,
+            max_read_output_chars = builtin_max_read_output_chars,
         )
 
     sk = skills !== nothing ? skills : SkillsConfig(
@@ -722,6 +748,8 @@ function Agent(
     st = streaming !== nothing ? streaming : StreamingConfig(enable = llm_stream)
     resolved_stream = llm_stream || st.enable
     mm = multimodal !== nothing ? multimodal : MultimodalConfig()
+    rl = rate_limit !== nothing ? rate_limit : RateLimitConfig()
+    tp = tool_policy !== nothing ? tool_policy : ToolPolicyConfig()
 
     return Agent(
         provider,
@@ -753,6 +781,8 @@ function Agent(
         ch,
         st,
         mm,
+        rl,
+        tp,
         enable_history_summarization,
         history_summarization_max_chars,
         enable_google_workspace,

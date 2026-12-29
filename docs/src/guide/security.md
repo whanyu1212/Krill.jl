@@ -231,11 +231,34 @@ The content scanner uses pattern matching, not sandboxed execution. It will catc
 
 The validation gate is a **defense-in-depth layer**, not a guarantee. Review installed skills when security matters.
 
-## What's Coming
+## File Read Size Caps
 
-The following are planned as part of Phase G — Security Hardening:
+`read_file` enforces two configurable limits (set via `BuiltinToolsConfig` or `[llm]` in `krill.toml`) to prevent memory spikes and context blowout:
 
-- **File read size limit** — cap single-call file reads
-- **Per-session rate limiting** — throttle requests per user
+- **`max_read_bytes`** (default `262_144` / 256 KiB) — checked via `filesize` *before* loading the file into memory.
+- **`max_read_output_chars`** (default `32_000`) — UTF-8-safe character cap applied while formatting numbered lines, with a continuation `offset=` hint when truncated.
 
-See the [Roadmap](../notes/roadmap.md) for the full list.
+## Per-Session / Per-User Rate Limiting
+
+Configure `[rate_limit]` in `krill.toml` (or `RateLimitConfig` on `Agent`) to enforce a sliding-window turn limit before invoking the LLM processor:
+
+```toml
+[rate_limit]
+enable    = true
+max_turns = 20
+window_s  = 60
+scope     = "session"   # or "user" to throttle across chats
+```
+
+Slash commands (`/help`, `/stop`, `/profile`, `/tools`) and synthetic `cron` / `subagent` events are exempt so users can always cancel or inspect a session.
+
+## Per-Session Tool Profiles & Permissions
+
+Control which tools are exposed to the LLM and permitted during dispatch on a per-session basis without restarting:
+
+- **Named profiles** (`full`, `coding`, `research`, `minimal`, plus custom `[tool_policy.profiles.<name>]` in `krill.toml`) filter tool schemas before calling the LLM and enforce the same policy at `dispatch_tool` time (`E_PERMISSION_DENIED`).
+- **Live slash commands**: `/profile [name]`, `/tools`, `/tools allow <pattern>`, `/tools deny <pattern>`, and `/tools reset`.
+- **Persistence**: overrides persist per session to `~/.krill/sessions/<session>/policy.json` (configurable via `[tool_policy] persist = true`), so restrictions survive restarts and deploys.
+- Global `Agent.allowed_tools` remains a hard ceiling that per-session overrides cannot bypass.
+
+See the [Roadmap](../notes/roadmap.md) for upcoming security enhancements.

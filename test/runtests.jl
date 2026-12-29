@@ -28,6 +28,7 @@ const KRILL_TEST_ITEMS = Tuple{String,Int}[
     ("test_cron.jl", 8),
     ("test_global_memory.jl", 8),
     ("test_runtime.jl", 8),
+    ("test_guardrails_policy.jl", 8),
     ("test_runtime_sessions.jl", 6),
     ("test_session_consumer.jl", 6),
     ("test_integration.jl", 6),

@@ -6,6 +6,7 @@ using ..ChannelInterface: AbstractChannel
 using ..LLM:
     AbstractLLMProvider, OpenAIProvider, GeminiProvider, OpenAICompatProvider, CodexProvider, default_codex_auth_path
 using ..MCP: MCPServer, _normalize_transport
+using ..SessionPolicy: ToolProfile, RateLimitConfig, ToolPolicyConfig
 using ..AgentModule: Agent, AgentHooks,
     MemoryConfig, BuiltinToolsConfig, SkillsConfig,
     ClaudeCodeConfig, CodexConfig, PromptContextConfig, SubagentConfig,
@@ -143,6 +144,43 @@ function _validate_config(cfg::Dict)
         end
     end
 
+    # [llm] read-size caps
+    llm_cfg = get(cfg, "llm", nothing)
+    if llm_cfg isa Dict
+        for k in ("max_read_bytes", "max_read_output_chars")
+            v = get(llm_cfg, k, nothing)
+            if v !== nothing && (!(v isa Integer) || v <= 0)
+                push!(errors, "[llm] $k must be a positive integer")
+            end
+        end
+    end
+
+    # [rate_limit]
+    if haskey(cfg, "rate_limit")
+        if !(cfg["rate_limit"] isa Dict)
+            push!(errors, "[rate_limit] section must be a TOML table")
+        else
+            try
+                _parse_rate_limit_config(cfg)
+            catch e
+                push!(errors, "[rate_limit] $(sprint(showerror, e))")
+            end
+        end
+    end
+
+    # [tool_policy]
+    if haskey(cfg, "tool_policy")
+        if !(cfg["tool_policy"] isa Dict)
+            push!(errors, "[tool_policy] section must be a TOML table")
+        else
+            try
+                _parse_tool_policy_config(cfg)
+            catch e
+                push!(errors, "[tool_policy] $(sprint(showerror, e))")
+            end
+        end
+    end
+
     isempty(errors) || throw(ConfigError(errors))
 end
 
@@ -221,6 +259,47 @@ function load_config(;
     )
 end
 
+function _parse_rate_limit_config(raw::AbstractDict)
+    rl_cfg = get(raw, "rate_limit", Dict())
+    rl_cfg isa AbstractDict || return RateLimitConfig()
+    return RateLimitConfig(
+        enable = Bool(get(rl_cfg, "enable", false)),
+        max_turns = Int(get(rl_cfg, "max_turns", 20)),
+        window_s = Float64(get(rl_cfg, "window_s", 60.0)),
+        scope = String(get(rl_cfg, "scope", "session")),
+    )
+end
+
+function _parse_tool_policy_config(raw::AbstractDict)
+    tp_cfg = get(raw, "tool_policy", Dict())
+    tp_cfg isa AbstractDict || return ToolPolicyConfig()
+    custom_profiles = Dict{String,ToolProfile}()
+    raw_profiles = get(tp_cfg, "profiles", Dict())
+    if raw_profiles isa AbstractDict
+        for (pname, pval) in pairs(raw_profiles)
+            pval isa AbstractDict || continue
+            desc = String(get(pval, "description", ""))
+            raw_allow = get(pval, "allow", String["*"])
+            raw_deny = get(pval, "deny", String[])
+            allow_vec = raw_allow isa AbstractVector ? String[String(x) for x in raw_allow] : String["*"]
+            deny_vec = raw_deny isa AbstractVector ? String[String(x) for x in raw_deny] : String[]
+            clean_name = lowercase(strip(String(pname)))
+            isempty(clean_name) && continue
+            custom_profiles[clean_name] = ToolProfile(
+                clean_name;
+                description = desc,
+                allow = allow_vec,
+                deny = deny_vec,
+            )
+        end
+    end
+    return ToolPolicyConfig(
+        default_profile = String(get(tp_cfg, "default_profile", "full")),
+        profiles = custom_profiles,
+        persist = Bool(get(tp_cfg, "persist", true)),
+    )
+end
+
 """
     start_agent!(config::KrillConfig; hooks=nothing)
 
@@ -280,6 +359,8 @@ function start_agent!(config::KrillConfig;
             enable = get(tc, "local_builtins", true),
             restrict_to_workspace = get_cfg(config.raw, "llm", "builtin_restrict_to_workspace"; default = true),
             enable_exec = get(tc, "exec", false),
+            max_read_bytes = Int(get_cfg(config.raw, "llm", "max_read_bytes"; default = 256 * 1024)),
+            max_read_output_chars = Int(get_cfg(config.raw, "llm", "max_read_output_chars"; default = 32_000)),
         ),
         skills = SkillsConfig(
             enable = get(tc, "builtin_skills", true),
@@ -332,6 +413,8 @@ function start_agent!(config::KrillConfig;
                 end,
             )
         end,
+        rate_limit = _parse_rate_limit_config(config.raw),
+        tool_policy = _parse_tool_policy_config(config.raw),
         # Flat flags
         enable_history_summarization = Bool(get(mem_cfg, "enable_compaction", get(tc, "history_summarization", true))),
         enable_cron = get(tc, "cron", true),

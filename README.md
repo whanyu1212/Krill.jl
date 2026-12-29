@@ -250,13 +250,11 @@ Krill is a focused tool — some things are intentionally out of scope for now, 
 
 | Area | Status | Notes |
 |---|:---:|---|
-| **Providers** | 🔜 | OpenAI, Gemini, Codex OAuth, and OpenAI-compatible (Ollama/vLLM/xAI) supported; native Anthropic Messages API planned |
 | **Channels** | 🔜 | Telegram and Discord (with streaming, media & voice notes); Slack and WhatsApp planned |
 | **MCP** | 🔧 | Custom Julia implementation — may have edge cases with non-standard servers |
-| **Telegram formatting** | 🔧 | Tables may misalign on mobile; long final messages (>4096 chars) not yet auto-split |
+| **Telegram tables** | 🔧 | Complex tables may misalign on narrow mobile screens |
 | **Generated images** | 🔜 | OpenAI `image_generation` display in chat not yet wired |
 | **Deployment** | 🔜 | Cloud Run and Compute Engine tested; broader hosting benchmarks planned |
-| **Permissions** | 🔜 | Tool access is global per-session; named tool profiles & per-session allowlists planned |
 
 > 🔜 planned &nbsp;|&nbsp; 🔧 known quirk
 

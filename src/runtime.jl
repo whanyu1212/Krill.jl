@@ -12,12 +12,18 @@ using ..ChannelInterface: AbstractChannel, ChannelState, channel_name, make_send
     hydrate_media, send_media_direct, make_inbound_handler
 using ..Echo: run_echo_loop!
 using ..Sessions: SessionStore
+using ..SessionPolicy:
+    RateLimitConfig,
+    SessionRateLimiter,
+    ToolPolicyConfig,
+    ToolPolicyStore,
+    effective_allowed_tools
 using ..SessionConsumer: run_session_loop!, echo_processor, SessionCancelScope, is_cancelled, clear_cancel!
 using ..Memory: MemoryStore
 using ..GlobalMemory: GlobalMemoryStore, load_global_memory
 using ..MemorySearch: make_cached_embedder
 using ..MemoryTools: register_memory_tools!
-using ..Tools: ToolRegistry, ToolDef, register_tool!, get_tool
+using ..Tools: ToolRegistry, ToolDef, register_tool!, get_tool, tool_names
 using ..Skills: SkillDef, discover_skills, skills_summary, load_always_skills, register_read_skill_tool!
 using ..PromptContext: DEFAULT_BOOTSTRAP_DOCS, load_bootstrap_docs, make_prompt_builder
 using ..LLM: AbstractLLMProvider, OpenAIProvider, GeminiProvider, GeminiOpenAICompatProvider,
@@ -428,6 +434,8 @@ function _build_agent_runtime(
             send_message_fn = send_tool_message,
             send_media_fn = send_tool_media,
             max_media_bytes = agent.multimodal.max_media_bytes,
+            max_read_bytes = agent.builtin_tools.max_read_bytes,
+            max_read_output_chars = agent.builtin_tools.max_read_output_chars,
             enable_claude_code = agent.claude_code.enable,
             claude_code_model = agent.claude_code.model,
             claude_code_timeout_s = Float64(agent.claude_code.timeout_s),
@@ -541,6 +549,8 @@ function _build_agent_runtime(
                     enable_web_search = !_has_provider_search,
                     web_search_max_results = agent.builtin_tools.web_search_max_results,
                     restrict_to_workspace = agent.builtin_tools.restrict_to_workspace,
+                    max_read_bytes = agent.builtin_tools.max_read_bytes,
+                    max_read_output_chars = agent.builtin_tools.max_read_output_chars,
                     send_message_fn = nothing,  # subagents don't send messages directly
                     enable_claude_code = agent.claude_code.enable,
                     claude_code_model = agent.claude_code.model,
@@ -706,6 +716,54 @@ function _build_agent_runtime(
         )
     end
 
+    rate_limiter = SessionRateLimiter(agent.rate_limit)
+    tool_policy_store = ToolPolicyStore(agent.tool_policy; data_dir = data_dir)
+    base_allowed_set = agent.allowed_tools === nothing ? nothing : Set{String}(agent.allowed_tools)
+    available_tool_names = String[]
+    let seen_tool_names = Set{String}()
+        if resolved_tool_registry !== nothing
+            for tn in tool_names(resolved_tool_registry)
+                if !(tn in seen_tool_names)
+                    push!(seen_tool_names, tn)
+                    push!(available_tool_names, tn)
+                end
+            end
+        end
+        if tools_for_processor isa AbstractVector
+            for item in tools_for_processor
+                tn = if item isa ToolDef
+                    item.name
+                elseif item isa AbstractDict
+                    raw_n = get(item, "name", get(item, :name, nothing))
+                    if raw_n isa AbstractString
+                        String(raw_n)
+                    else
+                        raw_t = get(item, "type", get(item, :type, nothing))
+                        if raw_t isa AbstractString &&
+                           (String(raw_t) == "web_search" || startswith(String(raw_t), "web_search"))
+                            "web_search"
+                        elseif raw_t isa AbstractString && String(raw_t) == "code_interpreter"
+                            "code_interpreter"
+                        elseif haskey(item, "googleSearch") || haskey(item, :googleSearch) ||
+                               haskey(item, "urlContext") || haskey(item, :urlContext)
+                            "web_search"
+                        elseif haskey(item, "codeExecution") || haskey(item, :codeExecution)
+                            "code_interpreter"
+                        else
+                            nothing
+                        end
+                    end
+                else
+                    nothing
+                end
+                if tn !== nothing && !(tn in seen_tool_names)
+                    push!(seen_tool_names, tn)
+                    push!(available_tool_names, tn)
+                end
+            end
+        end
+    end
+
     try
         active_streams = Dict{UUID,LiveTurnStream}()
         active_streams_lock = ReentrantLock()
@@ -798,6 +856,14 @@ function _build_agent_runtime(
             nothing
         end
 
+        tool_filter_cb =
+            (msg, names) -> effective_allowed_tools(
+                tool_policy_store,
+                msg.session_key,
+                names;
+                base_allowed = base_allowed_set,
+            )
+
         raw_processor = make_llm_processor(provider;
             system_prompt = system_prompt_for_processor,
             instructions_builder = instructions_builder,
@@ -824,6 +890,7 @@ function _build_agent_runtime(
             tool_clearing_keep_recent = agent.memory.tool_clearing_keep_recent,
             tool_clearing_threshold_chars = agent.memory.tool_clearing_threshold_chars,
             allowed_tools = agent.allowed_tools,
+            tool_filter = tool_filter_cb,
             enable_history_summarization = agent.enable_history_summarization,
             history_summarization_max_chars = agent.history_summarization_max_chars,
             stop_check = (msg) -> is_cancelled(cancel_scope, msg.session_key),
@@ -1033,6 +1100,10 @@ function _build_agent_runtime(
                 cancel_scope = cancel_scope,
                 global_memory_store = resolved_global_memory_store,
                 global_memory_provider = resolved_global_memory_store !== nothing ? provider : nothing,
+                rate_limiter = rate_limiter,
+                tool_policy_store = tool_policy_store,
+                available_tools = available_tool_names,
+                base_allowed_tools = base_allowed_set,
             )
     end
 
