@@ -12,6 +12,7 @@
     <img src="https://img.shields.io/badge/Julia-1.12%2B-purple.svg" alt="Julia 1.12+">
     <img src="https://img.shields.io/badge/status-work%20in%20progress-orange.svg" alt="WIP">
     <a href="https://github.com/whanyu1212/Krill.jl/blob/main/LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="MIT License"></a>
+    <a href="https://www.greptile.com/?utm_source=oss_badge&utm_medium=readme&utm_campaign=greptile_for_open_source"><img src="https://www.greptile.com/badge.svg" alt="Greptile: The War on Bugs"></a>
   </p>
 </p>
 
